@@ -74,6 +74,33 @@ static void odd_chunk(void)
 	free(samples);
 }
 
+#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
+static void odd_sf3_pcm_chunk(void)
+{
+	/* No pad: ASan must catch any two-byte read of the final single byte. */
+	unsigned char* bytes = (unsigned char*)malloc(5);
+	struct tsf_hydra hydra;
+	struct tsf_hydra_shdr headers[2];
+	float* samples = NULL;
+	unsigned int count;
+	int terminal;
+	assert(bytes);
+	bytes[0] = 0; bytes[1] = 128; bytes[2] = 255; bytes[3] = 127; bytes[4] = 42;
+	for (terminal = 0; terminal <= 1; terminal++)
+	{
+		memset(&hydra, 0, sizeof(hydra)); memset(headers, 0, sizeof(headers));
+		hydra.shdrs = headers; hydra.shdrNum = terminal ? 1 : 2;
+		headers[0].end = 3; count = 5;
+		assert(tsf_decode_sf3_samples(bytes, &samples, &count, &hydra));
+		assert(count == 2);
+		assert(samples[0] == (float)(-32768 / 32767.0) && samples[1] == 1.0f);
+		assert(samples[2] == 0.0f);
+		free(samples); samples = NULL;
+	}
+	free(bytes);
+}
+#endif
+
 int main(int argc, char** argv)
 {
 	tsf* pcm; tsf* reference; tsf* copy;
@@ -87,6 +114,7 @@ int main(int argc, char** argv)
 	#ifndef STB_VORBIS_INCLUDE_STB_VORBIS_H
 	assert(!tsf_load_filename("data/tone.sf3"));
 	#else
+	odd_sf3_pcm_chunk();
 	{ tsf* sf3 = tsf_load_filename("data/tone.sf3");
 	  assert(sf3 && sf3->fontSamples && !sf3->fontSamples16); tsf_close(sf3); }
 	#endif

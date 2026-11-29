@@ -1207,7 +1207,8 @@ static int tsf_decode_sf3_samples(const void* rawBuffer, float** pFloatBuffer, u
 				shdr->endLoop += fix_offset;
 			}
 			inEnd = in + ((shdr->end >= shdr->endLoop ? shdr->end : shdr->endLoop) - resNum);
-			if (i == shdrLast || (tsf_u8*)inEnd > (smplBuffer + smplLength)) inEnd = (short*)(smplBuffer + smplLength);
+			// An odd trailing byte is not a complete PCM frame.
+			if (i == shdrLast || (tsf_u8*)inEnd > (smplBuffer + (smplLength & ~1u))) inEnd = (short*)(smplBuffer + (smplLength & ~1u));
 			if (inEnd <= in) continue;
 
 			// expand our output buffer if necessary then convert the PCM data from short to float
