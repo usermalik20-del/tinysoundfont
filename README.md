@@ -91,10 +91,13 @@ behavior checks (UBSan) passed for focused native tests and additional fork
 regressions.
 
 **Limitations:** AddressSanitizer (ASan) could not run in the local sandbox, so
-memory-safety and leak checks are not fully signed off. The inherited audio
-reference hash differs after the earlier sample-tail safety change; it has not
-been replaced or approved as a new reference. There are no verified physical-device
-HiDef playback, sustained-load, memory-pressure or audio-underrun results yet.
+memory-safety and leak checks cannot be signed off from local runs alone. The
+four affected CI audio references now use actual CI renders with the intentional
+sample-tail safety guard; PCM16 remains byte-exact with the bounded float path.
+These hashes are toolchain-specific, not portable audio-quality fingerprints;
+see [baseline provenance and reproduction](tests/baselines/README.md). There are
+no verified physical-device HiDef playback, sustained-load, memory-pressure or
+audio-underrun results yet.
 These checks are not a promise that every bank or device will work.
 
 ## Documentation
