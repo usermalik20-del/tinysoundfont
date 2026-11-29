@@ -25,8 +25,9 @@ The library code is based on [SFZero by Steve Folta](https://github.com/stevefol
 ## What this fork adds
 
 This fork improves sound-bank compatibility, playback controls and checks for
-damaged files. The latest work below is local work awaiting publication, not a
-new upstream release.
+damaged files. The latest Android-focused work is published in the
+[`08de335`](https://github.com/usermalik20-del/tinysoundfont/commit/08de335c8290a58ee95ee2a16ccfcd61f528a705)
+release commit below; it is a fork-specific improvement, not an upstream release.
 
 - **Less memory for SF2 samples.** PCM16 keeps the bank's original 16-bit samples
   instead of expanding each to 32 bits. This halves sample storage, not the
