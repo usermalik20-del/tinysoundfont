@@ -413,7 +413,9 @@ typedef char tsf_char20[20];
 struct tsf
 {
 	struct tsf_preset* presets;
-	float* fontSamples;
+	float* fontSamples; /* SF3/Ogg decoded samples retain float precision. */
+	tsf_s16* fontSamples16; /* Native SF2 PCM; only one sample buffer is owned. */
+	unsigned int sampleTotal; /* Post-decode frame count, excluding interpolation pad. */
 	struct tsf_voice* voices;
 	struct tsf_channels* channels;
 
@@ -1237,11 +1239,38 @@ static int tsf_decode_sf3_samples(const void* rawBuffer, float** pFloatBuffer, u
 }
 #endif
 
-static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, unsigned int* pSmplCount, struct tsf_riffchunk *chunkSmpl, struct tsf_stream* stream)
+/* Read PCM directly into its final allocation. Bound read requests to signed-int
+ * range: tsf_stream.read returns int even when the chunk exceeds 2 GiB. */
+static int tsf_load_pcm_samples(tsf_s16** pShortBuffer, unsigned int* pSmplCount, struct tsf_riffchunk *chunkSmpl, struct tsf_stream* stream)
+{
+	tsf_u32 remaining = chunkSmpl->size & ~1u;
+	tsf_u8* out;
+	*pSmplCount = remaining / (unsigned int)sizeof(tsf_s16);
+	#if defined(__SIZEOF_SIZE_T__) && __SIZEOF_SIZE_T__ == 4
+	if ((size_t)*pSmplCount > (size_t)-1 / sizeof(tsf_s16) - 1) return 0;
+	#endif
+	*pShortBuffer = (tsf_s16*)TSF_MALLOC(((size_t)*pSmplCount + 1) * sizeof(tsf_s16));
+	if (!*pShortBuffer) return 0;
+	out = (tsf_u8*)*pShortBuffer;
+	while (remaining)
+	{
+		unsigned int count = (remaining > 1048576u ? 1048576u : remaining);
+		if (stream->read(stream->data, out, count) != (int)count) return 0;
+		out += count;
+		remaining -= count;
+	}
+	/* For an odd chunk, consume both its unused byte and its RIFF alignment byte. */
+	if ((chunkSmpl->size & 1) && !stream->skip(stream->data, 2)) return 0;
+	(*pShortBuffer)[*pSmplCount] = 0;
+	return 1;
+}
+
+static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, tsf_s16** pShortBuffer, unsigned int* pSmplCount, struct tsf_riffchunk *chunkSmpl, struct tsf_stream* stream)
 {
 	#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
 	// With OGG Vorbis support we cannot pre-allocate the memory for tsf_decode_sf3_samples
 	tsf_u32 resNum, resMax; float* oldres;
+	(void)pShortBuffer;
 	*pSmplCount = chunkSmpl->size;
 	*pRawBuffer = (void*)TSF_MALLOC(*pSmplCount);
 	if (!*pRawBuffer || (tsf_u32)stream->read(stream->data, *pRawBuffer, chunkSmpl->size) != chunkSmpl->size) return 0;
@@ -1259,23 +1288,9 @@ static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, unsigned in
 	*pSmplCount = resNum;
 	return 1;
 	#else
-	// Inline convert the samples from short to float
-	float *res, *out; const short *in;
 	(void)pRawBuffer;
-	*pSmplCount = chunkSmpl->size / (unsigned int)sizeof(short);
-	#if defined(__SIZEOF_SIZE_T__) && __SIZEOF_SIZE_T__ == 4
-	if ((size_t)*pSmplCount > (size_t)-1 / sizeof(float) - 1) return 0; //size computation would overflow (32-bit hosts)
-	#endif
-	// one extra zero sample at the end so linear interpolation never reads past the buffer
-	*pFloatBuffer = (float*)TSF_MALLOC(((size_t)*pSmplCount + 1) * sizeof(float));
-	if (!*pFloatBuffer) return 0;
-	// the raw 16 bit data is read into the front of the (larger) float buffer and widened in place, back to front
-	if ((tsf_u32)stream->read(stream->data, *pFloatBuffer, *pSmplCount * (unsigned int)sizeof(short)) != *pSmplCount * (unsigned int)sizeof(short)) return 0;
-	if (chunkSmpl->size & 1) { if (!stream->skip(stream->data, 1)) return 0; } //odd sized chunks have a trailing byte we did not read
-	for (res = *pFloatBuffer, out = res + *pSmplCount, in = (short*)res + *pSmplCount; out != res;)
-		*(--out) = (float)(*(--in) / 32767.0);
-	(*pFloatBuffer)[*pSmplCount] = 0.0f;
-	return 1;
+	(void)pFloatBuffer;
+	return tsf_load_pcm_samples(pShortBuffer, pSmplCount, chunkSmpl, stream);
 	#endif
 }
 
@@ -1476,7 +1491,17 @@ static float tsf_voice_lowpass_process(struct tsf_voice_lowpass* e, double In)
 
 /* Catmull-Rom spline interpolation for high-quality pitch shifting.
  * The render loop keeps position bounded; we only need local boundary handling. */
-static float tsf_voice_interpolate(const float* input, double position,
+/* Match the original PCM conversion exactly, including -32768. No clipping,
+ * /32768 normalization or reciprocal approximation: pinned audio stays stable. */
+static float tsf_sample_read(const tsf* f, unsigned int pos)
+{
+	/* Cubic interpolation can request two taps past the final frame.
+	 * Treat those taps as silence without reading beyond the one-frame pad. */
+	if (pos >= f->sampleTotal) return 0.0f;
+	return f->fontSamples16 ? (float)(f->fontSamples16[pos] / 32767.0) : f->fontSamples[pos];
+}
+
+static float tsf_voice_interpolate(const tsf* f, double position,
 	unsigned int sampleStart, unsigned int sampleEnd,
 	unsigned int loopStart, unsigned int loopEnd, TSF_BOOL isLooping)
 {
@@ -1497,10 +1522,10 @@ static float tsf_voice_interpolate(const float* input, double position,
 	}
 	unsigned int pos = (unsigned int)position;
 	float x = (float)(position - pos);
-	float a = input[(pos >= 1) ? pos - 1 : 0];
-	float b = input[pos];
-	float c = input[pos + 1];
-	float d = input[pos + 2];
+	float a = tsf_sample_read(f, (pos >= 1) ? pos - 1 : 0);
+	float b = tsf_sample_read(f, pos);
+	float c = tsf_sample_read(f, pos + 1);
+	float d = tsf_sample_read(f, pos + 2);
 	return b + 0.5f * x * (c - a + x * (2.0f*a - 5.0f*b + 4.0f*c - d + x * (3.0f*(b-c) + d-a)));
 }
 
@@ -1691,7 +1716,6 @@ static void tsf_voice_apply_modulators(tsf* f, struct tsf_voice* v, int dynamicO
 static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, int numSamples)
 {
 	struct tsf_region* region = v->region;
-	float* input = f->fontSamples;
 	float* outL = outputBuffer;
 	float* outR = (f->outputmode == TSF_STEREO_UNWEAVED ? outL + numSamples : TSF_NULL);
 
@@ -1773,13 +1797,13 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 										// High-quality Catmull-Rom interpolation (default) or linear fallback.
 					float val;
 					#if TSF_HIGH_QUALITY_INTERPOLATION
-					val = tsf_voice_interpolate(input, tmpSourceSamplePosition, region->offset, region->end, tmpLoopStart, tmpLoopEnd, isLooping);
+					val = tsf_voice_interpolate(f, tmpSourceSamplePosition, region->offset, region->end, tmpLoopStart, tmpLoopEnd, isLooping);
 					#else
 					{
 						unsigned int pos = (unsigned int)tmpSourceSamplePosition;
 						unsigned int nextPos = (pos >= tmpLoopEnd && isLooping ? tmpLoopStart : pos + 1);
 						float alpha = (float)(tmpSourceSamplePosition - (double)pos);
-						val = input[pos] * (1.0f - alpha) + input[nextPos] * alpha;
+						val = tsf_sample_read(f, pos) * (1.0f - alpha) + tsf_sample_read(f, nextPos) * alpha;
 					}
 					#endif
 
@@ -1802,13 +1826,13 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 										// High-quality Catmull-Rom interpolation (default) or linear fallback.
 					float val;
 					#if TSF_HIGH_QUALITY_INTERPOLATION
-					val = tsf_voice_interpolate(input, tmpSourceSamplePosition, region->offset, region->end, tmpLoopStart, tmpLoopEnd, isLooping);
+					val = tsf_voice_interpolate(f, tmpSourceSamplePosition, region->offset, region->end, tmpLoopStart, tmpLoopEnd, isLooping);
 					#else
 					{
 						unsigned int pos = (unsigned int)tmpSourceSamplePosition;
 						unsigned int nextPos = (pos >= tmpLoopEnd && isLooping ? tmpLoopStart : pos + 1);
 						float alpha = (float)(tmpSourceSamplePosition - (double)pos);
-						val = input[pos] * (1.0f - alpha) + input[nextPos] * alpha;
+						val = tsf_sample_read(f, pos) * (1.0f - alpha) + tsf_sample_read(f, nextPos) * alpha;
 					}
 					#endif
 
@@ -1830,13 +1854,13 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 										// High-quality Catmull-Rom interpolation (default) or linear fallback.
 					float val;
 					#if TSF_HIGH_QUALITY_INTERPOLATION
-					val = tsf_voice_interpolate(input, tmpSourceSamplePosition, region->offset, region->end, tmpLoopStart, tmpLoopEnd, isLooping);
+					val = tsf_voice_interpolate(f, tmpSourceSamplePosition, region->offset, region->end, tmpLoopStart, tmpLoopEnd, isLooping);
 					#else
 					{
 						unsigned int pos = (unsigned int)tmpSourceSamplePosition;
 						unsigned int nextPos = (pos >= tmpLoopEnd && isLooping ? tmpLoopStart : pos + 1);
 						float alpha = (float)(tmpSourceSamplePosition - (double)pos);
-						val = input[pos] * (1.0f - alpha) + input[nextPos] * alpha;
+						val = tsf_sample_read(f, pos) * (1.0f - alpha) + tsf_sample_read(f, nextPos) * alpha;
 					}
 					#endif
 
@@ -1863,7 +1887,8 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 	if (tmpLowpass.active || dynamicLowpass) v->lowpass = tmpLowpass;
 }
 
-TSFDEF tsf* tsf_load(struct tsf_stream* stream)
+/* Internal fast path: caller must validate that every sample header is PCM. */
+static tsf* tsf_load_internal(struct tsf_stream* stream, int validated_pcm)
 {
 	tsf* res = TSF_NULL;
 	struct tsf_riffchunk chunkHead;
@@ -1871,6 +1896,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	struct tsf_hydra hydra;
 	void* rawBuffer = TSF_NULL;
 	float* floatBuffer = TSF_NULL;
+	tsf_s16* shortBuffer = TSF_NULL;
 	tsf_u32 smplCount = 0;
 
 	if (!tsf_riffchunk_read(TSF_NULL, &chunkHead, stream) || !TSF_FourCCEquals(chunkHead.id, "sfbk"))
@@ -1923,9 +1949,13 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 						#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
 						|| TSF_FourCCEquals(chunk.id, "smpo")
 						#endif
-					) && !rawBuffer && !floatBuffer && chunk.size >= sizeof(short))
+					) && !rawBuffer && !floatBuffer && !shortBuffer && chunk.size >= sizeof(short))
 				{
-					if (!tsf_load_samples(&rawBuffer, &floatBuffer, &smplCount, &chunk, stream)) goto out_of_memory;
+					if (validated_pcm && TSF_FourCCEquals(chunk.id, "smpl"))
+					{
+						if (!tsf_load_pcm_samples(&shortBuffer, &smplCount, &chunk, stream)) goto out_of_memory;
+					}
+					else if (!tsf_load_samples(&rawBuffer, &floatBuffer, &shortBuffer, &smplCount, &chunk, stream)) goto out_of_memory;
 				}
 				else stream->skip(stream->data, chunk.size);
 			}
@@ -1936,7 +1966,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	{
 		//if (e) *e = TSF_INVALID_INCOMPLETE;
 	}
-	else if (!rawBuffer && !floatBuffer)
+	else if (!rawBuffer && !floatBuffer && !shortBuffer)
 	{
 		//if (e) *e = TSF_INVALID_NOSAMPLEDATA;
 	}
@@ -1947,13 +1977,24 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	else
 	{
 		#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
-		if (!floatBuffer && !tsf_decode_sf3_samples(rawBuffer, &floatBuffer, &smplCount, &hydra)) goto out_of_memory;
+		if (!floatBuffer && !shortBuffer && !tsf_decode_sf3_samples(rawBuffer, &floatBuffer, &smplCount, &hydra)) goto out_of_memory;
 		#endif
+		/* Reject compressed bytes on the PCM path, even without Vorbis or
+		 * when a caller incorrectly requests the validated fast path. */
+		if (shortBuffer)
+		{
+			int i;
+			for (i = 0; i < hydra.shdrNum; i++)
+				if (hydra.shdrs[i].sampleType & 0x30) goto out_of_memory;
+		}
 		res = (tsf*)TSF_MALLOC(sizeof(tsf));
 		if (res) TSF_MEMSET(res, 0, sizeof(tsf));
 		if (!res || !tsf_load_presets(res, &hydra, smplCount)) goto out_of_memory;
 		res->outSampleRate = 44100.0f;
 		res->fontSamples = floatBuffer;
+		res->fontSamples16 = shortBuffer;
+		res->sampleTotal = smplCount;
+		shortBuffer = TSF_NULL; // ownership transferred
 		floatBuffer = TSF_NULL; // don't free below
 	}
 	if (0)
@@ -1966,8 +2007,13 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	TSF_FREE(hydra.phdrs); TSF_FREE(hydra.pbags); TSF_FREE(hydra.pmods);
 	TSF_FREE(hydra.pgens); TSF_FREE(hydra.insts); TSF_FREE(hydra.ibags);
 	TSF_FREE(hydra.imods); TSF_FREE(hydra.igens); TSF_FREE(hydra.shdrs);
-	TSF_FREE(rawBuffer);   TSF_FREE(floatBuffer);
+	TSF_FREE(rawBuffer);   TSF_FREE(floatBuffer);   TSF_FREE(shortBuffer);
 	return res;
+}
+
+TSFDEF tsf* tsf_load(struct tsf_stream* stream)
+{
+	return tsf_load_internal(stream, 0);
 }
 
 TSFDEF tsf* tsf_copy(tsf* f)
@@ -2001,6 +2047,7 @@ TSFDEF void tsf_close(tsf* f)
 		for (; preset != presetEnd; preset++) TSF_FREE(preset->regions);
 		TSF_FREE(f->presets);
 		TSF_FREE(f->fontSamples);
+		TSF_FREE(f->fontSamples16);
 		TSF_FREE(f->refCount);
 	}
 	TSF_FREE(f->channels);
@@ -2751,6 +2798,11 @@ TSFDEF int tsf_channel_midi_control(tsf* f, int channel, int controller, int con
 		case 120 /*ALL_SOUND_OFF*/   : tsf_channel_sounds_off_all(f, channel); return 1;
 		case 123 /*ALL_NOTES_OFF*/   : tsf_channel_note_off_all(f, channel);   return 1;
 		case 121 /*ALL_CTRL_OFF*/    :
+			/* Reset performance sources and release pedal-held notes. */
+			c->cc[1] = c->cc[64] = 0;
+			c->chanPressure = 0;
+			tsf_channel_set_sustain(f, channel, 0);
+			tsf_channel_set_pitchwheel(f, channel, 8192);
 			c->midiVolume = c->midiExpression = 16383;
 			c->midiPan = 8192;
 			c->bank = 0;

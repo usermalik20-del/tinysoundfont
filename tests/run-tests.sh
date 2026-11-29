@@ -72,4 +72,12 @@ if [ -n "$STBVORBIS" ] && ls data/*.sf3 >/dev/null 2>&1; then
 	echo "[extra] SF3 fixture: $FIXTURE"
 	$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_sf3fix sf3fix.c -lm && /tmp/tsf_sf3fix "$FIXTURE"
 fi
+echo "[extra] PCM16 storage and exact float-backed rendering equivalence"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_pcm16 pcm16.c -lm
+/tmp/tsf_pcm16 $SF2
+if san_compile /tmp/tsf_pcm16_san pcm16.c; then /tmp/tsf_pcm16_san $SF2; fi
+echo "[extra] controller reset, sustain and preset/instrument modulators"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_controllers controllers.c -lm
+/tmp/tsf_controllers $SF2
+if san_compile /tmp/tsf_controllers_san controllers.c; then /tmp/tsf_controllers_san $SF2; fi
 echo "ALL TESTS PASSED"
