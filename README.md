@@ -78,6 +78,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ✅ Poly pressure / aftertouch (CC25)  
 ✅ Portamento / glide (CC65 + glissando)  
 ✅ Sostenuto pedal (CC66)  
+✅ **Lazy sample loading** (metadata-only, LRU cache, background prefetch)  
 ✅ Pitch bend, mod wheel, channel pressure  
 ✅ Bank/program changes, MIDI CC 0–127  
 ✅ Catmull-Rom interpolation (sounds better than linear)  
@@ -92,7 +93,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 - MIDI Tuning Standard (microtonal)
 - Full XG/GS SysEx beyond reverb/chorus macros
 - Per-voice effect sends (effects are global mix)
-- Lazy sample loading (all samples loaded at once)
+- Lazy sample loading — **IMPLEMENTED in `cc61b59`** (metadata-only load, LRU cache, background prefetch)
 
 ---
 
@@ -114,7 +115,10 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: `b7692fe` — FluidSynth Parity**  
+**Latest: `cc61b59` — Phase 3 Lazy Sample Loading**  
+Metadata-only load, samples fault in on first note-on. LRU cache (256 MB default), background prefetch hook. Enables 2 GB+ SoundFonts on mobile.
+
+**Previous: `b7692fe` — FluidSynth Parity**  
 Chorus, reverb, LFO waveforms, poly pressure, portamento, sostenuto, GS key shift, GS SysEx. All hardening tests pass.
 
 **Previous: `08de335` — PCM16 Storage**  
