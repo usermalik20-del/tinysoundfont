@@ -514,7 +514,10 @@ struct tsf_riffchunk { tsf_fourcc id; tsf_u32 size; };
 struct tsf_envelope { float delay, attack, hold, decay, sustain, release, keynumToHold, keynumToDecay; };
 struct tsf_voice_envelope { unsigned char segment, segmentIsExponential : 1, isAmpEnv : 1; short midiVelocity; float level, slope; int samplesUntilNextSegment; struct tsf_envelope parameters; };
 struct tsf_voice_lowpass { double QInv, a0, a1, b1, b2, z1, z2; double ta0, ta1, tb1, tb2; double currentFc; int rampRemaining, rampTotal; TSF_BOOL active; };
-struct tsf_voice_lfo { int samplesUntil; float level, delta; };
+/* Per-voice LFO. The SF2 frequency generator carries the LFO type in its two
+ * low bits (0 = random, 1 = sine, 2 = triangle; 3 is undefined and falls back
+ * to triangle); the remaining bits are the frequency in 1/1200th of a hertz. */
+struct tsf_voice_lfo { int samplesUntil; float level, delta; int freqCents; unsigned char type; float phase; unsigned int rnd; };
 
 /* SF2.01 section 8.2 modulator record */
 struct tsf_modulator
