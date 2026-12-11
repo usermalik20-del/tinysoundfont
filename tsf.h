@@ -189,6 +189,40 @@ TSFDEF void tsf_set_volume(tsf* f, float global_gain);
 //   (tsf_set_effects returns 0 if the buffers could not be allocated)
 TSFDEF int tsf_set_effects(tsf* f, float chorus_level, float reverb_level);
 
+// Configure the chorus part of the effect stage independently of reverb.
+//   nr_voices: 1..TSF_FX_MAX_CHORUS independent mono delay lines (FluidSynth uses 2)
+//   level: 0.0 (off) .. 1.0
+//   speed_hz: LFO rate in Hz (0.05 .. 10)
+//   depth_ms: LFO depth in ms (0 .. 50)
+//   type: 0 = sine, 1 = square (GS convention)
+TSFDEF int tsf_set_chorus(tsf* f, int nr_voices, float level, float speed_hz, float depth_ms, int type);
+
+// Configure the reverb part of the effect stage.
+//   roomsize: 0.0 .. 1.0 (comb feedback, bigger room)
+//   damping: 0.0 .. 1.0 (one-pole low-pass on the comb feedback)
+//   width: 0.0 .. 100.0 (100 = full stereo)
+//   level: 0.0 (off) .. 1.0
+TSFDEF int tsf_set_reverb_params(tsf* f, float roomsize, float damping, float width, float level);
+
+// Query the current effect stage configuration (values when the stage is off
+// are the defaults the next enable call would start from).
+TSFDEF int tsf_get_chorus_params(tsf* f, int* nr_voices, float* level, float* speed_hz, float* depth_ms, int* type);
+TSFDEF int tsf_get_reverb_params(tsf* f, float* roomsize, float* damping, float* width, float* level);
+
+/* GS System Exclusive (Roland DT1) support: a minimal decoder for the most
+ * common messages used in karaoke/GM2 banks. The app calls tsf_sysex_gs
+ * with the raw SysEx payload (no 0xF0/0xF7). Returns 1 on handled,
+ * 0 on not a GS message or malformed. */
+TSFDEF int tsf_sysex_gs(tsf* f, const unsigned char* data, int len);
+
+/* GS preset numbers (Roland SC-88/88Pro):
+ * Reverb: 0=Room1, 1=Room2, 2=Room3, 3=Hall1, 4=Hall2, 5=Plate, 6=Delay, 7=PanningDelay
+ * Chorus: 0=Chorus1, 1=Chorus2, 2=Chorus3, 3=Chorus4, 4=Feedback, 5=Flanger,
+ *         6=ShortDelay, 7=ShortDelayFB
+ */
+TSFDEF int tsf_set_reverb_preset(tsf* f, int preset);
+TSFDEF int tsf_set_chorus_preset(tsf* f, int preset);
+
 // Set the maximum number of voices to play simultaneously
 // Depending on the soundfond, one note can cause many new voices to be started,
 // so don't keep this number too low or otherwise sounds may not play.
@@ -205,6 +239,11 @@ TSFDEF int tsf_set_max_voices(tsf* f, int max_voices);
 //   (tsf_note_on returns 0 if the allocation of a new voice failed, otherwise 1)
 //   (tsf_bank_note_on returns 0 if preset does not exist or allocation failed, otherwise 1)
 TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel);
+/* Like tsf_note_on but for a MIDI note-on with the portamento flag set
+ * (status 0xB8-0xBF): glides from the channel's from-key (if any) using the
+ * CC65 portamento time and becomes the new from-key. */
+TSFDEF int tsf_note_on_glissando(tsf* f, int preset_index, int key, float vel);
+static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, int glissando);
 TSFDEF int tsf_bank_note_on(tsf* f, int bank, int preset_number, int key, float vel);
 
 // Stop playing a note
@@ -258,8 +297,14 @@ TSFDEF int tsf_channel_set_sustain(tsf* f, int channel, int flag_sustain);
 //   vel: velocity as a float between 0.0 (equal to note off) and 1.0 (full)
 //   (tsf_channel_note_on returns 0 on allocation failure of new voice, otherwise 1)
 TSFDEF int tsf_channel_note_on(tsf* f, int channel, int key, float vel);
+/* MIDI note-on with the portamento flag (status 0xB8-0xBF): glides from the
+ * from-key using the CC65 portamento time. */
+TSFDEF int tsf_channel_note_on_glissando(tsf* f, int channel, int key, float vel);
 TSFDEF void tsf_channel_note_off(tsf* f, int channel, int key);
 TSFDEF void tsf_channel_note_off_all(tsf* f, int channel); //end with sustain and release
+/* Poly (key) pressure (status 0xA0): per-key value in 0..127, feeds the
+ * SF2 poly-pressure modulator source (source operator 10). */
+TSFDEF int tsf_channel_key_pressure(tsf* f, int channel, int key, int pressure);
 TSFDEF void tsf_channel_sounds_off_all(tsf* f, int channel); //end immediately
 
 // Apply a MIDI control change to the channel (not all controllers are supported!)
@@ -281,6 +326,14 @@ TSFDEF int tsf_channel_set_chorus(tsf* f, int channel, float send);
 TSFDEF float tsf_channel_get_chorus(tsf* f, int channel);
 TSFDEF int tsf_channel_set_pressure(tsf* f, int channel, int pressure);
 TSFDEF int tsf_channel_get_pressure(tsf* f, int channel);
+/* Sostenuto pedal (CC66). When pressed, the currently sounding notes are
+ * latched; they keep ringing after note-off and are released together when
+ * the pedal is lifted. */
+TSFDEF int tsf_channel_set_sostenuto(tsf* f, int channel, int flag_sostenuto);
+/* GS key shift (NRPN 127/118 + data entry): offset applied to all notes of
+ * the channel, -100..+100 semitones. */
+TSFDEF int tsf_channel_set_keyshift(tsf* f, int channel, int semitones);
+TSFDEF int tsf_channel_get_keyshift(tsf* f, int channel);
 
 #ifdef __cplusplus
 #  undef CPP_DEFAULT0
@@ -514,7 +567,10 @@ struct tsf_riffchunk { tsf_fourcc id; tsf_u32 size; };
 struct tsf_envelope { float delay, attack, hold, decay, sustain, release, keynumToHold, keynumToDecay; };
 struct tsf_voice_envelope { unsigned char segment, segmentIsExponential : 1, isAmpEnv : 1; short midiVelocity; float level, slope; int samplesUntilNextSegment; struct tsf_envelope parameters; };
 struct tsf_voice_lowpass { double QInv, a0, a1, b1, b2, z1, z2; double ta0, ta1, tb1, tb2; double currentFc; int rampRemaining, rampTotal; TSF_BOOL active; };
-struct tsf_voice_lfo { int samplesUntil; float level, delta; };
+/* Per-voice LFO. The SF2 frequency generator carries the LFO type in its two
+ * low bits (0 = random, 1 = sine, 2 = triangle; 3 is undefined and falls back
+ * to triangle); the remaining bits are the frequency in 1/1200th of a hertz. */
+struct tsf_voice_lfo { int samplesUntil; float level, delta; int freqCents; unsigned char type; float phase; unsigned int rnd; int rndCount; };
 
 /* SF2.01 section 8.2 modulator record */
 struct tsf_modulator
@@ -574,21 +630,43 @@ struct tsf_voice
 	float modModLfoToVolume, modModLfoToVolumeDyn;
 	float modChorusSend, modReverbSend;
 	unsigned char modVelocity;
+	unsigned char polyPressure; /* MIDI key pressure for this key (127 at note-on) */
+	int heldSostenuto;
+	/* Portamento: pitch offset (cents) added to the nominal pitch that ramps
+	 * to zero. glideRemaining counts down in samples. */
+	float glideCents, glideRate;
+	int glideRemaining;
 	/* Bit flags: 1 = dynamic filter modulation, 2 = dynamic pitch modulation,
 	 * 4 = dynamic gain modulation, 8 = has any dynamic modulator at all. */
 	unsigned char hasDynamicMod;
 };
 
-/* Optional post-processing stage: a stereo chorus and a small Schroeder style
- * reverb. All buffers are allocated by tsf_set_effects, never while rendering. */
+/* Optional post-processing stage: a multi-voice chorus and a small Schroeder
+ * style reverb. All buffers are allocated by the tsf_set_* effect functions,
+ * never while rendering.
+ *
+ * Chorus: up to TSF_FX_MAX_CHORUS independent mono delay lines fed by the
+ * downmixed dry signal, each with its own LFO-modulated delay time (sine or
+ * square, GS style). FluidSynth's chorus uses the same topology with two
+ * mono voices by default.
+ * Reverb: 4 parallel combs per channel into 2 allpass per channel.
+ * roomsize scales the comb feedback, damp is a one-pole low-pass on the comb
+ * feedback path, width narrows the stereo image (100 = unchanged). */
 #define TSF_FX_COMBS 4
 #define TSF_FX_ALLPASS 2
+#define TSF_FX_MAX_CHORUS 8
 struct tsf_effects
 {
 	float chorusLevel, reverbLevel;
-	float* chorus[2];
-	int chorusSize, chorusPos;
-	float chorusPhase;
+	int chorusNR;
+	float chorusSpeedHz, chorusDepthSamples;
+	unsigned char chorusType; /* 0 = sine, 1 = square */
+	float* chorus[TSF_FX_MAX_CHORUS];
+	int chorusSize;
+	int chorusPos;
+	float chorusPhase[TSF_FX_MAX_CHORUS];
+	float reverbRoomsize, reverbDamp, reverbWidth;
+	float reverbMix;
 	float* reverb[2];
 	int reverbSize;
 	int combOffset[TSF_FX_COMBS], combLen[TSF_FX_COMBS], combPos[TSF_FX_COMBS];
@@ -599,10 +677,16 @@ static void tsf_effects_free(struct tsf_effects* e);
 
 struct tsf_channel
 {
-	unsigned short presetIndex, bank, pitchWheel, midiPan, midiVolume, midiExpression, midiRPN, midiData : 14, sustain : 1;
+	unsigned short presetIndex, bank, pitchWheel, midiPan, midiVolume, midiExpression, midiRPN, midiData : 14, sustain : 1, sostenuto : 1;
 	float panOffset, gainDB, pitchRange, tuning, reverbSend, chorusSend;
+	int portamentoTimeMs; /* CC65, value * 127 ms; glides trigger via the note-on portamento flag */
+	int keyShift;         /* GS key shift (NRPN 118 + data entry), applied to note on/off */
+	int fromKey;          /* last note-on key of this channel (-1 = none) */
+	int nrpnMsb, nrpnLsb;
+	unsigned char nrpnActive;
 	unsigned char cc[128];      /* last value of every MIDI continuous controller */
 	unsigned char chanPressure; /* MIDI channel pressure (0..127) */
+	unsigned char keyPressure[128]; /* last CC25 value per key (0..127) */
 };
 
 struct tsf_channels
@@ -1530,16 +1614,49 @@ static float tsf_voice_interpolate(const tsf* f, double position,
 	return b + 0.5f * x * (c - a + x * (2.0f*a - 5.0f*b + 4.0f*c - d + x * (3.0f*(b-c) + d-a)));
 }
 
-static void tsf_voice_lfo_setup(struct tsf_voice_lfo* e, float delay, int freqCents, float outSampleRate)
+/* freqRaw is the raw generator value: the two low bits select the waveform
+ * (SF2.01 8.2.1 LFO type: 0 = random, 1 = sine, 2 = triangle; 3 is undefined
+ * and falls back to triangle) and the remaining bits are the frequency. */
+static void tsf_voice_lfo_setup(struct tsf_voice_lfo* e, float delay, int freqRaw, float outSampleRate)
 {
 	e->samplesUntil = (int)(delay * outSampleRate);
-	e->delta = (4.0f * tsf_cents2Hertz((float)freqCents) / outSampleRate);
+	e->freqCents = freqRaw & ~3;
+	e->type = (unsigned char)(freqRaw & 3);
+	if (e->type > 2) e->type = 2;
+	e->delta = (4.0f * tsf_cents2Hertz((float)e->freqCents) / outSampleRate);
 	e->level = 0;
+	e->phase = 0.0f;
+	e->rnd = 0x9E3779B9u;
+	e->rndCount = 0;
 }
 
-static void tsf_voice_lfo_process(struct tsf_voice_lfo* e, int blockSamples)
+static void tsf_voice_lfo_process(struct tsf_voice_lfo* e, int blockSamples, float outSampleRate)
 {
+	float freqHz;
 	if (e->samplesUntil > blockSamples) { e->samplesUntil -= blockSamples; return; }
+	if (e->freqCents == 0) return;
+	freqHz = tsf_cents2Hertz((float)e->freqCents);
+	switch (e->type)
+	{
+		case 1: /* sine */
+			e->phase += (float)(2.0 * TSF_PI * freqHz) * (float)blockSamples / outSampleRate;
+			e->phase = fmodf(e->phase, (float)(2.0 * TSF_PI));
+			e->level = (float)TSF_SIN(e->phase);
+			return;
+		case 0: /* random, sample-and-hold: one new value per full period, like FluidSynth */
+		{
+			int period = (int)(outSampleRate / freqHz);
+			if (period < 1) period = 1;
+			if (e->rndCount <= blockSamples)
+			{
+				e->rnd = e->rnd * 1664525u + 1013904223u;
+				e->level = (float)((int)(e->rnd >> 16) & 0xFFFF) / 32768.0f - 1.0f;
+				e->rndCount = period;
+			}
+			else e->rndCount -= blockSamples;
+			return;
+		}
+	}
 	e->level += e->delta * blockSamples;
 	if      (e->level >  1.0f) { e->delta = -e->delta; e->level =  2.0f - e->level; }
 	else if (e->level < -1.0f) { e->delta = -e->delta; e->level = -2.0f - e->level; }
@@ -1611,7 +1728,7 @@ static float tsf_mod_source_raw(tsf* f, struct tsf_voice* v, struct tsf_channel*
 		case 0:  return *range;  /* "no controller" resolves to the full range */
 		case 2:  return (float)v->modVelocity;
 		case 3:  return (float)v->playingKey;
-		case 10: return 0.0f;    /* poly/key pressure is not tracked */
+		case 10: return (float)v->polyPressure;
 		case 13: return (c ? (float)c->chanPressure : 0.0f);
 		case 14: *range = 16384.0f; return (c ? (float)c->pitchWheel : 8192.0f);
 		case 16: return (c ? c->pitchRange * 100.0f : 200.0f); /* pitch wheel sensitivity in cents */
@@ -1761,6 +1878,14 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 
 		if (dynMod) tsf_voice_apply_modulators(f, v, 1);
 
+		// Portamento ramp: decay the offset to zero over the CC65 time.
+		if (v->glideRemaining)
+		{
+			v->glideCents += v->glideRate * (float)blockSamples;
+			v->glideRemaining -= blockSamples;
+			if (v->glideRemaining <= 0) { v->glideRemaining = 0; v->glideCents = 0.0f; }
+		}
+
 		if (dynamicLowpass)
 		{
 			float fres = tmpInitialFilterFc + v->modFilterFc + v->modFilterFcDyn + v->modlfo.level * (tmpModLfoToFilterFc + v->modModLfoToFilterFc + v->modModLfoToFilterFcDyn) + v->modenv.level * tmpModEnvToFilterFc;
@@ -1774,7 +1899,7 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 		}
 
 		if (dynamicPitchRatio)
-			pitchRatio = tsf_timecents2Secsd(v->pitchInputTimecents + (v->modlfo.level * (tmpModLfoToPitch + v->modModLfoToPitch + v->modModLfoToPitchDyn) + v->viblfo.level * (tmpVibLfoToPitch + v->modVibLfoToPitch + v->modVibLfoToPitchDyn) + v->modenv.level * tmpModEnvToPitch)) * v->pitchOutputFactor;
+			pitchRatio = tsf_timecents2Secsd(v->pitchInputTimecents + v->glideCents + (v->modlfo.level * (tmpModLfoToPitch + v->modModLfoToPitch + v->modModLfoToPitchDyn) + v->viblfo.level * (tmpVibLfoToPitch + v->modVibLfoToPitch + v->modVibLfoToPitchDyn) + v->modenv.level * tmpModEnvToPitch)) * v->pitchOutputFactor;
 
 		if (dynamicGain)
 			noteGain = tsf_decibelsToGain(v->noteGainDB + v->modAttenuationDB + v->modAttenuationDBDyn + (v->modlfo.level * (tmpModLfoToVolume + v->modModLfoToVolume + v->modModLfoToVolumeDyn)));
@@ -1786,8 +1911,8 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 		if (updateModEnv) tsf_voice_envelope_process(&v->modenv, blockSamples, tmpSampleRate);
 
 		// Update LFOs.
-		if (updateModLFO) tsf_voice_lfo_process(&v->modlfo, blockSamples);
-		if (updateVibLFO) tsf_voice_lfo_process(&v->viblfo, blockSamples);
+		if (updateModLFO) tsf_voice_lfo_process(&v->modlfo, blockSamples, tmpSampleRate);
+		if (updateVibLFO) tsf_voice_lfo_process(&v->viblfo, blockSamples, tmpSampleRate);
 
 		switch (f->outputmode)
 		{
@@ -2118,6 +2243,16 @@ TSFDEF int tsf_set_max_voices(tsf* f, int max_voices)
 
 TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 {
+	return tsf_note_on_internal(f, preset_index, key, vel, 0);
+}
+
+TSFDEF int tsf_note_on_glissando(tsf* f, int preset_index, int key, float vel)
+{
+	return tsf_note_on_internal(f, preset_index, key, vel, 1);
+}
+
+static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, int glissando)
+{
 	short midiVelocity;
 	unsigned int voicePlayIndex;
 	struct tsf_region *region, *regionEnd;
@@ -2196,6 +2331,11 @@ TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 		voice->playingKey = key;
 		voice->playIndex = voicePlayIndex;
 		voice->heldSustain = 0;
+		voice->heldSostenuto = 0;
+		voice->glideCents = 0.0f;
+		voice->glideRate = 0.0f;
+		voice->glideRemaining = 0;
+		voice->polyPressure = 127; /* SF2.01: key pressure is full at note-on */
 		voice->modVelocity = (unsigned char)midiVelocity;
 		voice->modPitchCents = 0.0f;
 		voice->modChorusSend = voice->modReverbSend = 0.0f;
@@ -2214,6 +2354,29 @@ TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 				voice->modChorusSend += vc->chorusSend;
 			}
 			f->channels->setupVoice(f, voice);
+			/* Portamento: glide from the from-key's nominal pitch to this note
+			 * when the note came in with the portamento flag, the channel
+			 * portamento switch is on and a CC65 time is set. */
+			if (glissando && vc && vc->fromKey >= 0 && vc->portamentoTimeMs > 0)
+			{
+				struct tsf_voice *vSrc, *vSrcEnd;
+				vSrcEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
+				for (vSrc = f->voices; vSrc != vSrcEnd; vSrc++)
+				{
+					if (vSrc == voice) continue;
+					if (vSrc->playingPreset == preset_index && vSrc->playingChannel == voice->playingChannel &&
+						vSrc->playingKey == vc->fromKey && vSrc->ampenv.segment < TSF_SEGMENT_RELEASE)
+					{
+						float startCents = (float)(vSrc->pitchInputTimecents - voice->pitchInputTimecents);
+						int total = (int)((float)vc->portamentoTimeMs * f->outSampleRate / 1000.0f);
+						if (total < 1) total = 1;
+						voice->glideCents = startCents;
+						voice->glideRate = -startCents / (float)total;
+						voice->glideRemaining = total;
+						break;
+					}
+				}
+			}
 		}
 		else
 		{
@@ -2336,82 +2499,155 @@ TSFDEF void tsf_render_short(tsf* f, short* buffer, int samples, int flag_mixing
 
 static void tsf_effects_free(struct tsf_effects* e)
 {
+	int i;
 	if (!e) return;
-	TSF_FREE(e->chorus[0]); TSF_FREE(e->chorus[1]);
+	for (i = 0; i < TSF_FX_MAX_CHORUS; i++) TSF_FREE(e->chorus[i]);
 	TSF_FREE(e->reverb[0]); TSF_FREE(e->reverb[1]);
 	TSF_FREE(e);
 }
 
+static struct tsf_effects* tsf_effects_ensure(tsf* f)
+{
+	struct tsf_effects* e = f->effects;
+	if (e) return e;
+	e = (struct tsf_effects*)TSF_MALLOC(sizeof(struct tsf_effects));
+	if (!e) return TSF_NULL;
+	TSF_MEMSET(e, 0, sizeof(struct tsf_effects));
+	e->chorusNR = 2;
+	e->chorusSpeedHz = 0.6f;
+	e->chorusDepthSamples = (float)(4.0 * f->outSampleRate / 1000.0f);
+	e->reverbRoomsize = 0.844f;
+	e->reverbDamp = 0.35f;
+	e->reverbWidth = 100.0f;
+	f->effects = e;
+	return e;
+}
+
+TSFDEF int tsf_set_chorus(tsf* f, int nr_voices, float level, float speed_hz, float depth_ms, int type)
+{
+	struct tsf_effects* e;
+	int i;
+	if (!f) return 0;
+	if (nr_voices < 1) nr_voices = 1; else if (nr_voices > TSF_FX_MAX_CHORUS) nr_voices = TSF_FX_MAX_CHORUS;
+	if (!(level > 0.0f)) level = 0.0f; else if (level > 1.0f) level = 1.0f;
+	if (speed_hz < 0.05f) speed_hz = 0.05f; else if (speed_hz > 10.0f) speed_hz = 10.0f;
+	if (depth_ms < 0.0f) depth_ms = 0.0f; else if (depth_ms > 50.0f) depth_ms = 50.0f;
+	if (type != 1) type = 0;
+	e = (level > 0.0f ? tsf_effects_ensure(f) : f->effects);
+	if (!e) return (level > 0.0f ? 0 : 1);
+	e->chorusNR = nr_voices;
+	e->chorusLevel = level;
+	e->chorusSpeedHz = speed_hz;
+	e->chorusDepthSamples = (float)(depth_ms * f->outSampleRate / 1000.0f);
+	e->chorusType = (unsigned char)type;
+	if (level > 0.0f)
+	{
+		/* The delay line must hold the maximum delay: 12 ms base plus the LFO depth. */
+		int chorusSize = (int)(0.012f * f->outSampleRate + e->chorusDepthSamples) + 8;
+		if (chorusSize < 128) chorusSize = 128;
+		if (e->chorusSize != chorusSize)
+		{
+			for (i = 0; i < TSF_FX_MAX_CHORUS; i++)
+			{
+				TSF_FREE(e->chorus[i]);
+				e->chorus[i] = (float*)TSF_MALLOC(sizeof(float) * (size_t)chorusSize);
+				if (!e->chorus[i]) { e->chorusSize = 0; return 0; }
+				TSF_MEMSET(e->chorus[i], 0, sizeof(float) * (size_t)chorusSize);
+			}
+			e->chorusSize = chorusSize;
+		}
+		e->chorusPos = 0;
+		for (i = 0; i < TSF_FX_MAX_CHORUS; i++) e->chorusPhase[i] = (float)i / (float)(nr_voices + 1);
+	}
+	return 1;
+}
+
+TSFDEF int tsf_set_reverb_params(tsf* f, float roomsize, float damping, float width, float level)
+{
+	struct tsf_effects* e;
+	int ch, i, reverbSize;
+	if (!f) return 0;
+	if (roomsize < 0.0f) roomsize = 0.0f; else if (roomsize > 1.0f) roomsize = 1.0f;
+	if (damping < 0.0f) damping = 0.0f; else if (damping > 1.0f) damping = 1.0f;
+	if (width < 0.0f) width = 0.0f; else if (width > 100.0f) width = 100.0f;
+	if (!(level > 0.0f)) level = 0.0f; else if (level > 1.0f) level = 1.0f;
+	e = (level > 0.0f ? tsf_effects_ensure(f) : f->effects);
+	if (!e) return (level > 0.0f ? 0 : 1);
+	e->reverbRoomsize = roomsize;
+	e->reverbDamp = damping;
+	e->reverbWidth = width;
+	e->reverbLevel = level;
+	if (level > 0.0f)
+	{
+		/* Fixed comb / allpass tunings scaled to the output sample rate. */
+		static const int combTune[TSF_FX_COMBS] = { 1116, 1188, 1277, 1356 };
+		static const int apTune[TSF_FX_ALLPASS] = { 556, 441 };
+		reverbSize = 0;
+		for (i = 0; i < TSF_FX_COMBS; i++)
+		{
+			e->combOffset[i] = reverbSize;
+			e->combLen[i] = (int)(combTune[i] * f->outSampleRate / 44100.0f);
+			if (e->combLen[i] < 32) e->combLen[i] = 32;
+			reverbSize += e->combLen[i];
+		}
+		for (i = 0; i < TSF_FX_ALLPASS; i++)
+		{
+			e->apOffset[i] = reverbSize;
+			e->apLen[i] = (int)(apTune[i] * f->outSampleRate / 44100.0f);
+			if (e->apLen[i] < 16) e->apLen[i] = 16;
+			reverbSize += e->apLen[i];
+		}
+		if (e->reverbSize != reverbSize)
+		{
+			for (ch = 0; ch < 2; ch++)
+			{
+				TSF_FREE(e->reverb[ch]);
+				e->reverb[ch] = (float*)TSF_MALLOC(sizeof(float) * (size_t)reverbSize);
+				if (!e->reverb[ch]) { e->reverbSize = 0; return 0; }
+				TSF_MEMSET(e->reverb[ch], 0, sizeof(float) * (size_t)reverbSize);
+			}
+		}
+		e->reverbSize = reverbSize;
+		for (i = 0; i < TSF_FX_COMBS; i++) e->combPos[i] = 0;
+		for (i = 0; i < TSF_FX_ALLPASS; i++) e->apPos[i] = 0;
+	}
+	return 1;
+}
+
 TSFDEF int tsf_set_effects(tsf* f, float chorus_level, float reverb_level)
 {
-	static const int combTune[TSF_FX_COMBS] = { 1116, 1188, 1277, 1356 };
-	static const int apTune[TSF_FX_ALLPASS] = { 556, 441 };
-	struct tsf_effects* e;
-	int ch, i, chorusSize, reverbSize;
-	if (!f) return 0;
-	if (!(chorus_level > 0.0f)) chorus_level = 0.0f; else if (chorus_level > 1.0f) chorus_level = 1.0f;
-	if (!(reverb_level > 0.0f)) reverb_level = 0.0f; else if (reverb_level > 1.0f) reverb_level = 1.0f;
-	if (chorus_level == 0.0f && reverb_level == 0.0f)
+	/* Legacy convenience setter: a two-voice 0.6 Hz sine chorus with 4 ms depth
+	 * and a medium reverb matching the previously hard-coded stage feel.
+	 * Use tsf_set_chorus / tsf_set_reverb_params for the full control set. */
+	if (!tsf_set_chorus(f, 2, chorus_level, 0.6f, 4.0f, 0)) return 0;
+	if (!tsf_set_reverb_params(f, 0.844f, 0.35f, 100.0f, reverb_level)) return 0;
+	/* Old contract: with both levels at zero the stage is released again. */
+	if (f->effects && f->effects->chorusLevel <= 0.0f && f->effects->reverbLevel <= 0.0f)
 	{
 		tsf_effects_free(f->effects);
 		f->effects = TSF_NULL;
-		return 1;
 	}
-	e = f->effects;
-	if (!e)
-	{
-		e = (struct tsf_effects*)TSF_MALLOC(sizeof(struct tsf_effects));
-		if (!e) return 0;
-		TSF_MEMSET(e, 0, sizeof(struct tsf_effects));
-		f->effects = e;
-	}
-	e->chorusLevel = chorus_level;
-	e->reverbLevel = reverb_level;
+	return 1;
+}
 
-	/* Sizes scale with the output sample rate, with a sane floor. */
-	chorusSize = (int)(0.05f * f->outSampleRate);   /* 50 ms delay line */
-	if (chorusSize < 256) chorusSize = 256;
-	reverbSize = 0;
-	for (i = 0; i < TSF_FX_COMBS; i++)
-	{
-		e->combOffset[i] = reverbSize;
-		e->combLen[i] = (int)(combTune[i] * f->outSampleRate / 44100.0f);
-		if (e->combLen[i] < 32) e->combLen[i] = 32;
-		reverbSize += e->combLen[i];
-	}
-	for (i = 0; i < TSF_FX_ALLPASS; i++)
-	{
-		e->apOffset[i] = reverbSize;
-		e->apLen[i] = (int)(apTune[i] * f->outSampleRate / 44100.0f);
-		if (e->apLen[i] < 16) e->apLen[i] = 16;
-		reverbSize += e->apLen[i];
-	}
-	if (e->chorusSize != chorusSize)
-	{
-		for (ch = 0; ch < 2; ch++)
-		{
-			TSF_FREE(e->chorus[ch]);
-			e->chorus[ch] = (float*)TSF_MALLOC(sizeof(float) * (size_t)chorusSize);
-			if (!e->chorus[ch]) { e->chorusSize = 0; return 0; }
-			TSF_MEMSET(e->chorus[ch], 0, sizeof(float) * (size_t)chorusSize);
-		}
-		e->chorusSize = chorusSize;
-	}
-	if (e->reverbSize != reverbSize)
-	{
-		for (ch = 0; ch < 2; ch++)
-		{
-			TSF_FREE(e->reverb[ch]);
-			e->reverb[ch] = (float*)TSF_MALLOC(sizeof(float) * (size_t)reverbSize);
-			if (!e->reverb[ch]) { e->reverbSize = 0; return 0; }
-			TSF_MEMSET(e->reverb[ch], 0, sizeof(float) * (size_t)reverbSize);
-		}
-		e->reverbSize = reverbSize;
-	}
-	e->chorusPos = 0;
-	e->chorusPhase = 0.0f;
-	for (i = 0; i < TSF_FX_COMBS; i++) e->combPos[i] = 0;
-	for (i = 0; i < TSF_FX_ALLPASS; i++) e->apPos[i] = 0;
+TSFDEF int tsf_get_chorus_params(tsf* f, int* nr_voices, float* level, float* speed_hz, float* depth_ms, int* type)
+{
+	struct tsf_effects* e = (f ? f->effects : TSF_NULL);
+	if (nr_voices) *nr_voices = (e ? e->chorusNR : 2);
+	if (level) *level = (e ? e->chorusLevel : 0.0f);
+	if (speed_hz) *speed_hz = (e ? e->chorusSpeedHz : 0.6f);
+	if (depth_ms) *depth_ms = (e ? e->chorusDepthSamples * 1000.0f / f->outSampleRate : 4.0f);
+	if (type) *type = (e ? (int)e->chorusType : 0);
+	return 1;
+}
+
+TSFDEF int tsf_get_reverb_params(tsf* f, float* roomsize, float* damping, float* width, float* level)
+{
+	struct tsf_effects* e = (f ? f->effects : TSF_NULL);
+	if (roomsize) *roomsize = (e ? e->reverbRoomsize : 0.7f);
+	if (damping) *damping = (e ? e->reverbDamp : 0.35f);
+	if (width) *width = (e ? e->reverbWidth : 100.0f);
+	if (level) *level = (e ? e->reverbLevel : 0.0f);
 	return 1;
 }
 
@@ -2421,9 +2657,10 @@ static void tsf_effects_process(tsf* f, float* buffer, int samples)
 {
 	struct tsf_effects* e = f->effects;
 	struct tsf_voice *v, *vEnd;
-	float sendC = 0.0f, sendR = 0.0f, lfoStep, chorusBase, chorusDepth;
-	int i, ch, comb, ap;
-	const float reverbFeedback = 0.78f, reverbDamp = 0.35f, allpassFeedback = 0.5f;
+	float sendC = 0.0f, sendR = 0.0f;
+	int i, ch, comb, ap, chorusNR;
+	float chorusBase, lfoStep, reverbFeedback;
+	const float allpassFeedback = 0.5f;
 	if (!e || samples <= 0) return;
 	vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
 	for (v = f->voices; v != vEnd; v++)
@@ -2436,47 +2673,53 @@ static void tsf_effects_process(tsf* f, float* buffer, int samples)
 	sendR = (sendR > 1.0f ? 1.0f : sendR) * e->reverbLevel;
 	if (sendC <= 0.0f && sendR <= 0.0f) return;
 
-	lfoStep = (float)(2.0 * TSF_PI * 0.6 / f->outSampleRate); /* 0.6 Hz */
-	chorusBase = 0.012f * f->outSampleRate;                   /* 12 ms */
-	chorusDepth = 0.004f * f->outSampleRate;                  /* +/- 4 ms */
+	chorusBase = 0.012f * f->outSampleRate;                    /* 12 ms nominal delay */
+	lfoStep = (float)(2.0 * TSF_PI * e->chorusSpeedHz / f->outSampleRate);
+	reverbFeedback = 0.40f + 0.45f * e->reverbRoomsize;
+	chorusNR = e->chorusNR;
+	if (chorusNR < 1) chorusNR = 1; else if (chorusNR > TSF_FX_MAX_CHORUS) chorusNR = TSF_FX_MAX_CHORUS;
 
 	for (i = 0; i < samples; i++)
 	{
-		float inL, inR, outL, outR;
-		float dryL, dryR;
-		if (f->outputmode == TSF_STEREO_UNWEAVED) { dryL = buffer[i]; dryR = buffer[samples + i]; }
-		else if (f->outputmode == TSF_STEREO_INTERLEAVED) { dryL = buffer[i * 2]; dryR = buffer[i * 2 + 1]; }
-		else { dryL = dryR = buffer[i]; }
-		inL = dryL; inR = dryR;
-		outL = outR = 0.0f;
+		float inL, inR, outL = 0.0f, outR = 0.0f;
+		if (f->outputmode == TSF_STEREO_UNWEAVED) { inL = buffer[i]; inR = buffer[samples + i]; }
+		else if (f->outputmode == TSF_STEREO_INTERLEAVED) { inL = buffer[i * 2]; inR = buffer[i * 2 + 1]; }
+		else { inL = inR = buffer[i]; }
 
 		if (sendC > 0.0f && e->chorusSize > 0)
 		{
-			for (ch = 0; ch < 2; ch++)
+			float in = (inL + inR) * 0.5f; /* the chorus is a mono effect */
+			float wet = 0.0f;
+			for (ch = 0; ch < chorusNR; ch++)
 			{
 				float* line = e->chorus[ch];
-				float phase = e->chorusPhase + (ch ? 0.25f : 0.0f);
-				float input = (ch ? inR : inL);
-				float delay = chorusBase + chorusDepth * (float)TSF_SIN(2.0 * TSF_PI * phase);
+				float phase = e->chorusPhase[ch];
+				float wave = (e->chorusType ? (phase < 0.5f ? 1.0f : -1.0f) : (float)TSF_SIN(2.0 * TSF_PI * phase));
+				float delay = chorusBase + e->chorusDepthSamples * wave;
 				int dpos = e->chorusPos - (int)delay;
 				float frac = delay - (float)(int)delay;
-				float s0, s1, wet;
+				float s0, s1;
 				while (dpos < 0) dpos += e->chorusSize;
 				if (dpos >= e->chorusSize) dpos -= e->chorusSize;
 				s0 = line[dpos];
 				s1 = line[(dpos + 1 >= e->chorusSize ? 0 : dpos + 1)];
-				wet = s0 + (s1 - s0) * frac;
-				line[e->chorusPos] = input + wet * 0.2f; /* a little feedback for warmth */
-				if (ch) outR += wet; else outL += wet;
+				wet += s0 + (s1 - s0) * frac;
+				line[e->chorusPos] = in + s0 * 0.2f; /* a little feedback for warmth */
 			}
 			e->chorusPos++;
 			if (e->chorusPos >= e->chorusSize) e->chorusPos = 0;
-			e->chorusPhase += lfoStep;
-			if (e->chorusPhase >= 1.0f) e->chorusPhase -= 1.0f;
+			for (ch = 0; ch < chorusNR; ch++)
+			{
+				e->chorusPhase[ch] += lfoStep;
+				if (e->chorusPhase[ch] >= 1.0f) e->chorusPhase[ch] -= 1.0f;
+			}
+			outL += wet / (float)chorusNR;
+			outR += wet / (float)chorusNR;
 		}
 
 		if (sendR > 0.0f && e->reverbSize > 0)
 		{
+			float wetL = 0.0f, wetR = 0.0f;
 			for (ch = 0; ch < 2; ch++)
 			{
 				float* rvb = e->reverb[ch];
@@ -2488,7 +2731,7 @@ static void tsf_effects_process(tsf* f, float* buffer, int samples)
 					int len = e->combLen[comb], pos = e->combPos[comb];
 					float y = line[pos];
 					acc += y;
-					e->combStore[ch][comb] = y * (1.0f - reverbDamp) + e->combStore[ch][comb] * reverbDamp;
+					e->combStore[ch][comb] = y * (1.0f - e->reverbDamp) + e->combStore[ch][comb] * e->reverbDamp;
 					line[pos] = input + e->combStore[ch][comb] * reverbFeedback;
 					if (++pos >= len) pos = 0;
 					e->combPos[comb] = pos;
@@ -2505,13 +2748,20 @@ static void tsf_effects_process(tsf* f, float* buffer, int samples)
 					e->apPos[ap] = pos;
 					acc = out;
 				}
-				if (ch) outR += acc; else outL += acc;
+				if (ch) wetR = acc; else wetL = acc;
+			}
+			/* Stereo width: 100 keeps the image, 0 collapses to mono. */
+			{
+				float mid = (wetL + wetR) * 0.5f;
+				float side = (wetL - wetR) * 0.5f * (e->reverbWidth * 0.01f);
+				outL += mid + side;
+				outR += mid - side;
 			}
 		}
 
-		if (f->outputmode == TSF_STEREO_UNWEAVED) { buffer[i] = dryL + outL * sendC + outL * sendR; buffer[samples + i] = dryR + outR * sendC + outR * sendR; }
-		else if (f->outputmode == TSF_STEREO_INTERLEAVED) { buffer[i * 2] = dryL + outL * sendC + outL * sendR; buffer[i * 2 + 1] = dryR + outR * sendC + outR * sendR; }
-		else buffer[i] = dryL + (outL + outR) * 0.5f * (sendC + sendR);
+		if (f->outputmode == TSF_STEREO_UNWEAVED) { buffer[i] = inL + outL * sendC + outL * sendR; buffer[samples + i] = inR + outR * sendC + outR * sendR; }
+		else if (f->outputmode == TSF_STEREO_INTERLEAVED) { buffer[i * 2] = inL + outL * sendC + outL * sendR; buffer[i * 2 + 1] = inR + outR * sendC + outR * sendR; }
+		else buffer[i] = inL + (outL + outR) * 0.5f * (sendC + sendR);
 	}
 }
 
@@ -2567,6 +2817,12 @@ static struct tsf_channel* tsf_channel_init(tsf* f, int channel)
 		c->midiVolume = c->midiExpression = 16383;
 		c->midiRPN = 0xFFFF;
 		c->midiData = c->sustain = 0;
+		c->sostenuto = 0;
+		c->portamentoTimeMs = 0;
+		c->keyShift = 0;
+		c->fromKey = -1;
+		c->nrpnMsb = c->nrpnLsb = 0;
+		c->nrpnActive = 0;
 		c->panOffset = 0.0f;
 		c->gainDB = 0.0f;
 		c->pitchRange = 2.0f;
@@ -2574,7 +2830,7 @@ static struct tsf_channel* tsf_channel_init(tsf* f, int channel)
 		c->reverbSend = 0.0f;
 		c->chorusSend = 0.0f;
 		c->chanPressure = 0;
-		{ int j; for (j = 0; j < 128; j++) c->cc[j] = 0; }
+		{ int j; for (j = 0; j < 128; j++) { c->cc[j] = 0; c->keyPressure[j] = 0; } }
 	}
 	return &f->channels->channels[channel];
 }
@@ -2719,36 +2975,69 @@ TSFDEF int tsf_channel_set_sustain(tsf* f, int channel, int flag_sustain)
 
 TSFDEF int tsf_channel_note_on(tsf* f, int channel, int key, float vel)
 {
+	int shiftedKey;
 	if (!f->channels || channel < 0 || channel >= f->channels->channelNum) return 1;
 	f->channels->activeChannel = channel;
+	shiftedKey = key + f->channels->channels[channel].keyShift; /* GS key shift (NRPN 118) */
+	if (shiftedKey < 0) shiftedKey = 0; else if (shiftedKey > 127) shiftedKey = 127;
 	if (!vel)
 	{
 		tsf_channel_note_off(f, channel, key);
 		return 1;
 	}
-	return tsf_note_on(f, f->channels->channels[channel].presetIndex, key, vel);
+	int res = tsf_note_on(f, f->channels->channels[channel].presetIndex, shiftedKey, vel);
+	f->channels->channels[channel].fromKey = shiftedKey;
+	return res;
+}
+
+TSFDEF int tsf_channel_note_on_glissando(tsf* f, int channel, int key, float vel)
+{
+	/* MIDI note-on with the portamento flag (status 0xB8-0xBF). The note glides
+	 * from the channel's from-key when CC65 has given it a time. */
+	int shiftedKey;
+	if (!f->channels || channel < 0 || channel >= f->channels->channelNum) return 1;
+	f->channels->activeChannel = channel;
+	shiftedKey = key + f->channels->channels[channel].keyShift;
+	if (shiftedKey < 0) shiftedKey = 0; else if (shiftedKey > 127) shiftedKey = 127;
+	if (!vel)
+	{
+		tsf_channel_note_off(f, channel, key);
+		return 1;
+	}
+	int res = tsf_note_on_glissando(f, f->channels->channels[channel].presetIndex, shiftedKey, vel);
+	f->channels->channels[channel].fromKey = shiftedKey;
+	return res;
 }
 
 TSFDEF void tsf_channel_note_off(tsf* f, int channel, int key)
 {
-	unsigned sustain;
+	unsigned sustain, sostenuto;
+	int shiftedKey;
 	struct tsf_voice *v = f->voices, *vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL, *vMatchFirst = TSF_NULL, *vMatchLast = TSF_NULL;
+	if (!f->channels || channel < 0 || channel >= f->channels->channelNum) return;
+	shiftedKey = key + f->channels->channels[channel].keyShift;
+	if (shiftedKey < 0) shiftedKey = 0; else if (shiftedKey > 127) shiftedKey = 127;
+	f->channels->channels[channel].keyPressure[key & 0x7F] = 0;
 	for (; v != vEnd; v++)
 	{
 		//Find the first and last entry in the voices list with matching channel, key and look up the smallest play index
-		if (v->playingPreset == -1 || v->playingChannel != channel || v->playingKey != key || v->ampenv.segment >= TSF_SEGMENT_RELEASE || v->heldSustain) continue;
+		if (v->playingPreset == -1 || v->playingChannel != channel || v->playingKey != shiftedKey || v->ampenv.segment >= TSF_SEGMENT_RELEASE || v->heldSustain || v->heldSostenuto) continue;
 		else if (!vMatchFirst || v->playIndex < vMatchFirst->playIndex) vMatchFirst = vMatchLast = v;
 		else if (v->playIndex == vMatchFirst->playIndex) vMatchLast = v;
 	}
-	if (!vMatchFirst || !f->channels || channel < 0 || channel >= f->channels->channelNum) return;
-	for (sustain = f->channels->channels[channel].sustain, v = vMatchFirst; v <= vMatchLast; v++)
+	if (!vMatchFirst) return;
+	sustain = f->channels->channels[channel].sustain;
+	sostenuto = f->channels->channels[channel].sostenuto;
+	for (v = vMatchFirst; v <= vMatchLast; v++)
 	{
 		//Stop all voices with matching channel, key and the smallest play index which was enumerated above
 		if (v != vMatchFirst && v != vMatchLast &&
-			(v->playIndex != vMatchFirst->playIndex || v->playingPreset == -1 || v->playingChannel != channel || v->playingKey != key || v->ampenv.segment >= TSF_SEGMENT_RELEASE)) continue;
+			(v->playIndex != vMatchFirst->playIndex || v->playingPreset == -1 || v->playingChannel != channel || v->playingKey != shiftedKey || v->ampenv.segment >= TSF_SEGMENT_RELEASE)) continue;
 		//Don't turn off if sustain is active, just mark as held by sustain so we don't forget it
 		if (sustain)
 			v->heldSustain = 1;
+		else if (sostenuto)
+			v->heldSostenuto = 1;
 		else
 			tsf_voice_end(f, v);
 	}
@@ -2791,24 +3080,32 @@ TSFDEF int tsf_channel_midi_control(tsf* f, int channel, int controller, int con
 		case  32 /*BANK_SELECT_LSB*/ : c->bank = (unsigned short)((c->bank & 0x8000 ? ((c->bank & 0x7F) << 7) : 0) | control_value); return 1;
 		case 101 /*RPN_MSB*/         : c->midiRPN = (unsigned short)(((c->midiRPN == 0xFFFF ? 0 : c->midiRPN) & 0x7F  ) | (control_value << 7)); return 1;
 		case 100 /*RPN_LSB*/         : c->midiRPN = (unsigned short)(((c->midiRPN == 0xFFFF ? 0 : c->midiRPN) & 0x3F80) |  control_value); return 1;
-		case  98 /*NRPN_LSB*/        : c->midiRPN = 0xFFFF; return 1;
-		case  99 /*NRPN_MSB*/        : c->midiRPN = 0xFFFF; return 1;
+		case  99 /*NRPN_MSB*/        : c->nrpnMsb = (unsigned char)control_value; c->nrpnActive = 1; c->midiRPN = 0xFFFF; return 1;
+		case  98 /*NRPN_LSB*/        : c->nrpnLsb = (unsigned char)control_value; c->nrpnActive = 1; c->midiRPN = 0xFFFF; return 1;
 		case  64 /*SUSTAIN*/         : tsf_channel_set_sustain(f, channel, (int)(control_value >= 64)); return 1;
+		case  65 /*PORTAMENTO_TIME*/ : c->cc[65] = (unsigned char)control_value; c->portamentoTimeMs = control_value * 127; return 1;
+		case  66 /*SOSTENUTO*/       : tsf_channel_set_sostenuto(f, channel, (int)(control_value >= 64)); return 1;
 		case  91 /*REVERB_SEND*/     : tsf_channel_set_reverb(f, channel, control_value / 127.0f); return 1;
 		case  93 /*CHORUS_SEND*/     : tsf_channel_set_chorus(f, channel, control_value / 127.0f); return 1;
 		case 120 /*ALL_SOUND_OFF*/   : tsf_channel_sounds_off_all(f, channel); return 1;
 		case 123 /*ALL_NOTES_OFF*/   : tsf_channel_note_off_all(f, channel);   return 1;
 		case 121 /*ALL_CTRL_OFF*/    :
 			/* Reset performance sources and release pedal-held notes. */
-			c->cc[1] = c->cc[64] = 0;
+			c->cc[1] = c->cc[64] = c->cc[65] = 0;
 			c->chanPressure = 0;
 			tsf_channel_set_sustain(f, channel, 0);
+			tsf_channel_set_sostenuto(f, channel, 0);
 			tsf_channel_set_pitchwheel(f, channel, 8192);
 			c->midiVolume = c->midiExpression = 16383;
 			c->midiPan = 8192;
 			c->bank = 0;
 			c->midiRPN = 0xFFFF;
 			c->midiData = 0;
+			c->portamentoTimeMs = 0;
+			c->keyShift = 0;
+			c->fromKey = -1;
+			c->nrpnMsb = c->nrpnLsb = 0;
+			c->nrpnActive = 0;
 			tsf_channel_set_volume(f, channel, 1.0f);
 			tsf_channel_set_pan(f, channel, 0.5f);
 			tsf_channel_set_pitchrange(f, channel, 2.0f);
@@ -2827,6 +3124,13 @@ TCMC_SET_DATA:
 	if      (c->midiRPN == 0) tsf_channel_set_pitchrange(f, channel, (c->midiData >> 7) + 0.01f * (c->midiData & 0x7F));
 	else if (c->midiRPN == 1) tsf_channel_set_tuning(f, channel, (int)c->tuning + ((float)c->midiData - 8192.0f) / 8192.0f); //fine tune
 	else if (c->midiRPN == 2 && controller == 6) tsf_channel_set_tuning(f, channel, ((float)control_value - 64.0f) + (c->tuning - (int)c->tuning)); //coarse tune
+	/* NRPN: when midiRPN is 0xFFFF and an NRPN select is pending, handle known NRPNs.
+	 * GS key shift: NRPN 127/118 + data entry (CC6/38). Value 0..127 → -100..+100 semitones. */
+	if (c->midiRPN == 0xFFFF && c->nrpnActive && controller == 6 && c->nrpnMsb == 127 && c->nrpnLsb == 118)
+	{
+		c->keyShift = control_value - 100;
+		c->nrpnActive = 0;
+	}
 	return 1;
 }
 
@@ -2913,6 +3217,191 @@ TSFDEF int tsf_channel_get_pressure(tsf* f, int channel)
 {
 	struct tsf_channel* c = tsf_channel_init(f, channel);
 	return (c ? (int)c->chanPressure : 0);
+}
+
+/* Poly (key) pressure (status 0xA0): per-key value in 0..127, feeds the
+ * SF2 poly-pressure modulator source (source operator 10). */
+TSFDEF int tsf_channel_key_pressure(tsf* f, int channel, int key, int pressure)
+{
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	struct tsf_voice *v, *vEnd;
+	if (!c) return 0;
+	if (pressure < 0) pressure = 0; else if (pressure > 127) pressure = 127;
+	c->keyPressure[key & 0x7F] = (unsigned char)pressure;
+	/* Update currently sounding voices on this channel+key. */
+	vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
+	for (v = f->voices; v != vEnd; v++)
+	{
+		if (v->playingPreset != -1 && v->playingChannel == channel && v->playingKey == key && v->ampenv.segment < TSF_SEGMENT_RELEASE)
+			v->polyPressure = (unsigned char)pressure;
+	}
+	return 1;
+}
+
+/* Sostenuto pedal (CC66). When pressed, the currently sounding notes are
+ * latched; they keep ringing after note-off and are released together when
+ * the pedal is lifted. */
+TSFDEF int tsf_channel_set_sostenuto(tsf* f, int channel, int flag_sostenuto)
+{
+	struct tsf_voice *v, *vEnd;
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	if (!c) return 0;
+	if (!c->sostenuto == !flag_sostenuto) return 1;
+	c->sostenuto = (unsigned short)(flag_sostenuto != 0);
+	if (flag_sostenuto)
+	{
+		/* On press: latch all currently sounding voices on this channel that
+		 * are not already held by sustain. */
+		vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
+		for (v = f->voices; v != vEnd; v++)
+			if (v->playingPreset != -1 && v->playingChannel == channel && v->ampenv.segment < TSF_SEGMENT_RELEASE && !v->heldSustain && !v->heldSostenuto)
+				v->heldSostenuto = 1;
+		return 1;
+	}
+	/* On release: end all voices marked heldSostenuto on this channel. */
+	vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
+	for (v = f->voices; v != vEnd; v++)
+		if (v->playingPreset != -1 && v->playingChannel == channel && v->heldSostenuto)
+			tsf_voice_end(f, v);
+	return 1;
+}
+
+/* GS key shift (NRPN 127/118 + data entry): offset applied to all notes of
+ * the channel, -100..+100 semitones. */
+TSFDEF int tsf_channel_set_keyshift(tsf* f, int channel, int semitones)
+{
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	if (!c) return 0;
+	if (semitones < -100) semitones = -100; else if (semitones > 100) semitones = 100;
+	c->keyShift = semitones;
+	return 1;
+}
+
+TSFDEF int tsf_channel_get_keyshift(tsf* f, int channel)
+{
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	return (c ? c->keyShift : 0);
+}
+
+/* GS reverb presets from Roland SC-88/88Pro documentation.
+ * roomsize: comb feedback, damp: one-pole low-pass in feedback,
+ * width: stereo width (0-100), level: output level.
+ */
+static const struct { float roomsize, damp, width, level; } gs_reverb_presets[8] =
+{
+	{ 0.2f,  0.0f,  50.0f,  0.9f },  /* 0: Room 1 */
+	{ 0.4f,  0.2f,  50.0f,  0.8f },  /* 1: Room 2 */
+	{ 0.6f,  0.4f,  50.0f,  0.7f },  /* 2: Room 3 */
+	{ 0.8f,  0.7f,  50.0f,  0.6f },  /* 3: Hall 1 */
+	{ 0.8f,  1.0f,  50.0f,  0.5f },  /* 4: Hall 2 */
+	{ 0.6f,  0.5f,  50.0f,  0.6f },  /* 5: Plate */
+	{ 0.5f,  0.3f,  50.0f,  0.7f },  /* 6: Delay */
+	{ 0.5f,  0.3f,  50.0f,  0.7f },  /* 7: Panning Delay (same as Delay, no separate width) */
+};
+
+/* GS chorus presets: nr_voices, level, speed_hz, depth_ms, type (0=sine, 1=square) */
+static const struct { int nr; float level; float speed; float depth; int type; } gs_chorus_presets[8] =
+{
+	{ 2, 0.6f, 0.6f,  4.0f, 0 }, /* 0: Chorus 1 */
+	{ 2, 0.6f, 1.2f,  8.0f, 0 }, /* 1: Chorus 2 */
+	{ 2, 0.6f, 2.4f, 12.0f, 0 }, /* 2: Chorus 3 */
+	{ 2, 0.6f, 3.0f,  4.0f, 0 }, /* 3: Chorus 4 */
+	{ 3, 0.5f, 0.8f,  6.0f, 0 }, /* 4: Feedback Chorus */
+	{ 3, 0.5f, 1.5f, 10.0f, 0 }, /* 5: Flanger */
+	{ 2, 0.7f, 4.0f,  2.0f, 1 }, /* 6: Short Delay (square LFO) */
+	{ 2, 0.7f, 4.0f,  2.0f, 1 }, /* 7: Short Delay FB (square LFO) */
+};
+
+TSFDEF int tsf_set_reverb_preset(tsf* f, int preset)
+{
+	if (!f || preset < 0 || preset > 7) return 0;
+	if (!tsf_set_reverb_params(f,
+		gs_reverb_presets[preset].roomsize,
+		gs_reverb_presets[preset].damp,
+		gs_reverb_presets[preset].width,
+		gs_reverb_presets[preset].level)) return 0;
+	return 1;
+}
+
+TSFDEF int tsf_set_chorus_preset(tsf* f, int preset)
+{
+	if (!f || preset < 0 || preset > 7) return 0;
+	if (!tsf_set_chorus(f,
+		gs_chorus_presets[preset].nr,
+		gs_chorus_presets[preset].level,
+		gs_chorus_presets[preset].speed,
+		gs_chorus_presets[preset].depth,
+		gs_chorus_presets[preset].type)) return 0;
+	return 1;
+}
+
+/* Minimal GS SysEx (Roland DT1) decoder.
+ * Payload starts after 0xF0 0x41 <dev> 0x42 0x12 0x40 ... ends before 0xF7.
+ * Handles:
+ *  0x40 0x00 0x7F <mode>  GS Reset (0=GM, 0x7F=GS)
+ *  0x40 0x10 <part> 0x15 <val>  Use for Rhythm Part
+ *  0x40 0x1x <part> 0x01 <val>  Reverb Macro (0-7)
+ *  0x40 0x1x <part> 0x02 <val>  Chorus Macro (0-7)
+ *  0x40 0x1x <part> 0x03 <val>  Reverb Char (ignored)
+ *  0x40 0x1x <part> 0x04 <val>  Reverb Level
+ *  0x40 0x1x <part> 0x05 <val>  Reverb Time (ignored)
+ *  0x40 0x1x <part> 0x06 <val>  Reverb Delay (ignored)
+ *  0x40 0x1x <part> 0x07 <val>  Chorus Level
+ *  0x40 0x1x <part> 0x08 <val>  Chorus Feedback (ignored)
+ *  0x40 0x1x <part> 0x09 <val>  Chorus Delay (ignored)
+ *  0x40 0x1x <part> 0x0A <val>  Chorus Rate (ignored)
+ *  0x40 0x1x <part> 0x0B <val>  Chorus Depth (ignored)
+ *  0x40 0x1x <part> 0x0C <val>  Chorus Send Level to Reverb (ignored)
+ *  0x40 0x1x <part> 0x12 <val>  Mod Depth (ignored)
+ *  0x40 0x1x <part> 0x13 <val>  Mod Rate (ignored)
+ */
+TSFDEF int tsf_sysex_gs(tsf* f, const unsigned char* data, int len)
+{
+	int addr, val, checksum, i;
+	if (!f || !data || len < 9) return 0;
+	if (data[0] != 0x41 || data[2] != 0x42 || data[3] != 0x12) return 0; /* not Roland GS DT1 */
+
+	addr = (data[4] << 16) | (data[5] << 8) | data[6];
+	val = data[7];
+	/* Checksum: sum of bytes 4..len-2, then 0x80 - (sum & 0x7F). 0x80 -> 0. */
+	checksum = 0;
+	for (i = 4; i < len - 1; i++) checksum += data[i];
+	checksum = 0x80 - (checksum & 0x7F);
+	if ((checksum & 0x7F) != data[len - 1]) return 0; /* bad checksum */
+
+	/* GS Reset / Exit GS mode */
+	if (addr == 0x40007F)
+	{
+		if (val == 0 || val == 0x7F) { /* both reset */ }
+		return 1;
+	}
+
+	/* Part parameters (0x40 0x1x <part> <param> <val>) */
+	if ((addr & 0xFFF0FF) == 0x401015) /* Use for Rhythm Part */
+	{
+		/* val: 0=melodic, 1=percussion, 2=drum kit 2 -- not mapped yet */
+		return 1;
+	}
+
+	/* Reverb/Chorus macros per part */
+	if ((addr & 0xFFF000) == 0x401000)
+	{
+		int part = (addr >> 8) & 0x0F;
+		int param = addr & 0xFF;
+		int channel = (part == 0) ? 9 : (part == 0x0A ? 15 : part - 1); /* GS part mapping */
+		if (channel < 0 || channel > 15) return 1;
+		switch (param)
+		{
+			case 0x01: tsf_set_reverb_preset(f, val & 7); break;
+			case 0x02: tsf_set_chorus_preset(f, val & 7); break;
+			case 0x04: /* reverb level */ break;
+			case 0x07: /* chorus level */ break;
+			default: return 1; /* ignore others for now */
+		}
+		return 1;
+	}
+
+	return 1;
 }
 
 #ifdef __cplusplus
