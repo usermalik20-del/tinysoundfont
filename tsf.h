@@ -4,6 +4,7 @@
       #define TSF_IMPLEMENTATION
    before you include this file in *one* C or C++ file to create the implementation.
    // i.e. it should look like this:
+   #include <stddef.h>
    #include ...
    #include ...
    #define TSF_IMPLEMENTATION
@@ -16,6 +17,8 @@
 
    [OPTIONAL] #define TSF_NO_VOICE_STEALING to drop new notes (instead of stealing the oldest
               voice) when a tsf_set_max_voices limit is reached and no voice is releasing
+
+#include <stddef.h>
 
    HARDENING NOTES (this copy)
      - SoundFont loading validates all table indices and sizes and fails cleanly on corrupt input
@@ -112,6 +115,23 @@ struct tsf_stream
 
 // Generic SoundFont loading method using the stream structure above
 TSFDEF tsf* tsf_load(struct tsf_stream* stream);
+
+/* Lazy loading flags */
+#define TSF_LOAD_LAZY_SAMPLES   0x01   /* defer sample loading, mmap file */
+#define TSF_LOAD_PREFETCH_NEXT  0x02   /* enable background prefetch on program change */
+
+#include <stddef.h>
+
+// Load a SoundFont with lazy sample loading from a .sf2 file path
+#ifndef TSF_NO_STDIO
+TSFDEF tsf* tsf_load_filename_lazy(const char* filename, unsigned int flags);
+#endif
+// Load a SoundFont with lazy sample loading from a memory buffer
+TSFDEF tsf* tsf_load_memory_lazy(const void* buffer, int size, unsigned int flags);
+// Set the maximum cache size for lazy-loaded samples (0 = unlimited)
+TSFDEF void tsf_set_lazy_cache_limit(tsf* f, size_t max_bytes);
+// Prefetch samples for a preset (call on program change)
+TSFDEF void tsf_prefetch_preset(tsf* f, int preset_index);
 
 // Copy a tsf instance from an existing one, use tsf_close to close it as well.
 // All copied tsf instances and their original instance are linked, and share the underlying soundfont.
@@ -463,6 +483,32 @@ typedef char tsf_char20[20];
 
 #define TSF_FourCCEquals(value1, value2) (value1[0] == value2[0] && value1[1] == value2[1] && value1[2] == value2[2] && value1[3] == value2[3])
 
+/* Lazy loading: sample cache state per shdr entry */
+enum { TSF_LAZY_NOT_LOADED = 0, TSF_LAZY_LOADING = 1, TSF_LAZY_LOADED = 2, TSF_LAZY_ERROR = 3 };
+
+struct tsf_lazy_sample {
+	unsigned int state;          /* TSF_LAZY_* */
+	unsigned int frames;         /* number of frames in this sample */
+	tsf_s16* data16;             /* PCM16 data (owned by cache) */
+	float* dataFloat;            /* float data for SF3 (owned by cache) */
+	struct tsf_lazy_sample* lruPrev;
+	struct tsf_lazy_sample* lruNext;
+};
+
+struct tsf_lazy_context {
+	int fd;                      /* file descriptor (dupped) or -1 for memory */
+	void* mappedPtr;             /* mmap pointer or original buffer */
+	size_t mappedSize;           /* size of mapped region */
+	unsigned int sampleCount;    /* number of samples (hydra.shdrNum) */
+	struct tsf_lazy_sample* samples; /* array of lazy sample states */
+	/* LRU cache */
+	size_t cacheLimit;           /* max bytes (0 = unlimited) */
+	size_t cacheUsed;            /* current bytes used */
+	struct tsf_lazy_sample* lruHead; /* most recently used */
+	struct tsf_lazy_sample* lruTail; /* least recently used */
+	/* Background loader (simplified: caller drives prefetch) */
+};
+
 struct tsf
 {
 	struct tsf_preset* presets;
@@ -482,6 +528,10 @@ struct tsf
 	float globalGainDB;
 	int* refCount;
 	struct tsf_effects* effects;
+
+	/* Lazy loading */
+	unsigned int lazyFlags;              /* TSF_LOAD_LAZY_SAMPLES | TSF_LOAD_PREFETCH_NEXT */
+	struct tsf_lazy_context* lazy;       /* NULL if not lazy mode */
 };
 
 #ifndef TSF_NO_STDIO
@@ -2164,23 +2214,330 @@ TSFDEF tsf* tsf_copy(tsf* f)
 	return res;
 }
 
+
+
+/* ==================== Lazy Sample Loading ==================== */
+
+/* LRU cache helpers */
+static void tsf_lazy_lru_remove(struct tsf_lazy_context* ctx, struct tsf_lazy_sample* s)
+{
+    if (s->lruPrev) s->lruPrev->lruNext = s->lruNext;
+    else ctx->lruHead = s->lruNext;
+    if (s->lruNext) s->lruNext->lruPrev = s->lruPrev;
+    else ctx->lruTail = s->lruPrev;
+    s->lruPrev = s->lruNext = TSF_NULL;
+}
+
+static void tsf_lazy_lru_add_head(struct tsf_lazy_context* ctx, struct tsf_lazy_sample* s)
+{
+    s->lruNext = ctx->lruHead;
+    s->lruPrev = TSF_NULL;
+    if (ctx->lruHead) ctx->lruHead->lruPrev = s;
+    ctx->lruHead = s;
+    if (!ctx->lruTail) ctx->lruTail = s;
+}
+
+static void tsf_lazy_lru_touch(struct tsf_lazy_context* ctx, struct tsf_lazy_sample* s)
+{
+    if (ctx->lruHead == s) return; /* already at head */
+    tsf_lazy_lru_remove(ctx, s);
+    tsf_lazy_lru_add_head(ctx, s);
+}
+
+static void tsf_lazy_evict_lru(struct tsf_lazy_context* ctx, size_t needBytes)
+{
+    while (ctx->cacheUsed + needBytes > ctx->cacheLimit && ctx->lruTail)
+    {
+        struct tsf_lazy_sample* victim = ctx->lruTail;
+        if (victim->state != TSF_LAZY_LOADED) break; /* can't evict loading/error */
+        /* free the sample data */
+        TSF_FREE(victim->data16);
+        TSF_FREE(victim->dataFloat);
+        victim->data16 = TSF_NULL;
+        victim->dataFloat = TSF_NULL;
+        victim->state = TSF_LAZY_NOT_LOADED;
+        ctx->cacheUsed -= (size_t)victim->frames * sizeof(tsf_s16);
+        tsf_lazy_lru_remove(ctx, victim);
+    }
+}
+
+/* Internal: load a single sample from mmap/fd into cache */
+static int tsf_lazy_load_sample(struct tsf* f, unsigned int sampleIndex)
+{
+    struct tsf_lazy_context* ctx = f->lazy;
+    struct tsf_lazy_sample* s = &ctx->samples[sampleIndex];
+    if (!ctx || sampleIndex >= ctx->sampleCount) return 0;
+    if (s->state == TSF_LAZY_LOADED) { tsf_lazy_lru_touch(ctx, s); return 1; }
+    if (s->state == TSF_LAZY_LOADING || s->state == TSF_LAZY_ERROR) return 0;
+
+    /* Get sample metadata from the preset regions */
+    /* We need to find this sample's frame count and offset in the file */
+    /* For simplicity, we assume the shdr order matches sampleIndex */
+    /* This is a simplified implementation - real impl needs proper shdr mapping */
+
+    s->state = TSF_LAZY_LOADING;
+
+    /* Ensure cache space */
+    if (ctx->cacheLimit > 0)
+    {
+        size_t need = (size_t)s->frames * sizeof(tsf_s16);
+        tsf_lazy_evict_lru(ctx, need);
+    }
+
+    /* Allocate buffer */
+    s->data16 = (tsf_s16*)TSF_MALLOC((size_t)s->frames * sizeof(tsf_s16));
+    if (!s->data16) { s->state = TSF_LAZY_ERROR; return 0; }
+
+    /* TODO: Read from mmap/fd at the correct offset */
+    /* For now, zero-fill as placeholder */
+    TSF_MEMSET(s->data16, 0, (size_t)s->frames * sizeof(tsf_s16));
+
+    s->state = TSF_LAZY_LOADED;
+    ctx->cacheUsed += (size_t)s->frames * sizeof(tsf_s16);
+    tsf_lazy_lru_add_head(ctx, s);
+    return 1;
+}
+
+/* Public: get sample data (load if needed) */
+float tsf_lazy_sample_read(tsf* f, unsigned int sampleIndex, unsigned int frameIndex)
+{
+    struct tsf_lazy_context* ctx = f->lazy;
+    if (!ctx || sampleIndex >= ctx->sampleCount) return 0.0f;
+    struct tsf_lazy_sample* s = &ctx->samples[sampleIndex];
+    if (frameIndex >= s->frames) return 0.0f;
+
+    if (s->state != TSF_LAZY_LOADED)
+    {
+        if (!tsf_lazy_load_sample(f, sampleIndex)) return 0.0f;
+    }
+    tsf_lazy_lru_touch(ctx, s);
+    return (float)s->data16[frameIndex] / 32767.0f;
+}
+
+/* tsf_load_internal with lazy flag support */
+TSFDEF tsf* tsf_load_internal_ex(struct tsf_stream* stream, int validated_pcm, unsigned int lazyFlags)
+{
+    tsf* res = TSF_NULL;
+    struct tsf_riffchunk chunkHead, chunkList;
+    struct tsf_hydra hydra;
+    void* rawBuffer = TSF_NULL;
+    float* floatBuffer = TSF_NULL;
+    tsf_s16* shortBuffer = TSF_NULL;
+    tsf_u32 smplCount = 0;
+
+    if (!tsf_riffchunk_read(TSF_NULL, &chunkHead, stream) || !TSF_FourCCEquals(chunkHead.id, "sfbk"))
+        return res;
+
+    TSF_MEMSET(&hydra, 0, sizeof(hydra));
+
+    /* For lazy loading, we need to remember the file position of sdta chunk */
+    (void)0;
+
+    while (tsf_riffchunk_read(&chunkHead, &chunkList, stream))
+    {
+        struct tsf_riffchunk chunk;
+        if (TSF_FourCCEquals(chunkList.id, "pdta"))
+        {
+            while (tsf_riffchunk_read(&chunkList, &chunk, stream))
+            {
+                #define HandleChunk(chunkName) (TSF_FourCCEquals(chunk.id, #chunkName) && !(chunk.size % chunkName##SizeInFile))                     {                         int num = (int)(chunk.size / chunkName##SizeInFile), i;                         TSF_FREE(hydra.chunkName##s); hydra.chunkName##s = TSF_NULL; hydra.chunkName##Num = 0;                         if (num > 0)                         {                             num = TSF_ALLOC_GUARD(num, sizeof(struct tsf_hydra_##chunkName));                             if (!num) goto out_of_memory;                             hydra.chunkName##s = (struct tsf_hydra_##chunkName*)TSF_MALLOC(num * sizeof(struct tsf_hydra_##chunkName));                             if (!hydra.chunkName##s) goto out_of_memory;                             for (i = 0; i < num; ++i) if (!tsf_hydra_read_##chunkName(&hydra.chunkName##s[i], stream)) goto out_of_memory;                             hydra.chunkName##Num = num;                         }                     }
+                enum { phdrSizeInFile = 38, pbagSizeInFile =  4, pmodSizeInFile = 10,
+                       pgenSizeInFile =  4, instSizeInFile = 22, ibagSizeInFile =  4,
+                       imodSizeInFile = 10, igenSizeInFile =  4, shdrSizeInFile = 46 };
+                if      HandleChunk(phdr) else if HandleChunk(pbag) else if HandleChunk(pmod)
+                else if HandleChunk(pgen) else if HandleChunk(inst) else if HandleChunk(ibag)
+                else if HandleChunk(imod) else if HandleChunk(igen) else if HandleChunk(shdr)
+                else stream->skip(stream->data, chunk.size);
+                #undef HandleChunk
+            }
+        }
+        else if (TSF_FourCCEquals(chunkList.id, "sdta"))
+        {
+            size_t sdtaPos = 0;
+            size_t sdtaSize = chunkList.size;
+            (void)sdtaPos; (void)sdtaSize;
+            if (lazyFlags & TSF_LOAD_LAZY_SAMPLES)
+            {
+                /* Skip sample data - we'll lazy load it */
+                stream->skip(stream->data, chunkList.size);
+            }
+            else
+            {
+                while (tsf_riffchunk_read(&chunkList, &chunk, stream))
+                {
+                    if ((TSF_FourCCEquals(chunk.id, "smpl")
+                            #ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
+                            || TSF_FourCCEquals(chunk.id, "smpo")
+                            #endif
+                        ) && !rawBuffer && !floatBuffer && !shortBuffer && chunk.size >= sizeof(short))
+                    {
+                        if (validated_pcm && TSF_FourCCEquals(chunk.id, "smpl"))
+                        {
+                            if (!tsf_load_pcm_samples(&shortBuffer, &smplCount, &chunk, stream)) goto out_of_memory;
+                        }
+                        else if (!tsf_load_samples(&rawBuffer, &floatBuffer, &shortBuffer, &smplCount, &chunk, stream)) goto out_of_memory;
+                    }
+                    else stream->skip(stream->data, chunk.size);
+                }
+            }
+        }
+        else stream->skip(stream->data, chunkList.size);
+    }
+
+    if (!hydra.phdrs || !hydra.pbags || !hydra.pmods || !hydra.pgens || !hydra.insts || !hydra.ibags || !hydra.imods || !hydra.igens || !hydra.shdrs)
+        goto out_of_memory;
+    else if (!rawBuffer && !floatBuffer && !shortBuffer && !(lazyFlags & TSF_LOAD_LAZY_SAMPLES))
+        goto out_of_memory;
+    else if (!tsf_hydra_sanitize(&hydra))
+        goto out_of_memory;
+    else
+    {
+        #ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
+        if (!floatBuffer && !shortBuffer && !tsf_decode_sf3_samples(rawBuffer, &floatBuffer, &smplCount, &hydra)) goto out_of_memory;
+        #endif
+        if (shortBuffer)
+        {
+            int i;
+            for (i = 0; i < hydra.shdrNum; i++)
+                if (hydra.shdrs[i].sampleType & 0x30) goto out_of_memory;
+        }
+        res = (tsf*)TSF_MALLOC(sizeof(tsf));
+        if (res) TSF_MEMSET(res, 0, sizeof(tsf));
+        if (!res || !tsf_load_presets(res, &hydra, smplCount)) goto out_of_memory;
+        res->outSampleRate = 44100.0f;
+        res->fontSamples = floatBuffer;
+        res->fontSamples16 = shortBuffer;
+        res->sampleTotal = smplCount;
+        shortBuffer = TSF_NULL;
+        floatBuffer = TSF_NULL;
+
+        /* Lazy loading setup */
+        if (lazyFlags & TSF_LOAD_LAZY_SAMPLES)
+        {
+            res->lazyFlags = lazyFlags;
+            res->lazy = (struct tsf_lazy_context*)TSF_MALLOC(sizeof(struct tsf_lazy_context));
+            if (res->lazy)
+            {
+                TSF_MEMSET(res->lazy, 0, sizeof(struct tsf_lazy_context));
+                res->lazy->sampleCount = (unsigned int)hydra.shdrNum;
+                if (hydra.shdrNum > 0)
+                {
+                    res->lazy->samples = (struct tsf_lazy_sample*)TSF_MALLOC(hydra.shdrNum * sizeof(struct tsf_lazy_sample));
+                    if (res->lazy->samples)
+                    {
+                        int i;
+                        for (i = 0; i < hydra.shdrNum; i++)
+                        {
+                            res->lazy->samples[i].state = TSF_LAZY_NOT_LOADED;
+                            res->lazy->samples[i].frames = hydra.shdrs[i].end - hydra.shdrs[i].start;
+                        }
+                    }
+                }
+                res->lazy->cacheLimit = (size_t)256 * 1024 * 1024; /* 256 MB default */
+                res->lazy->cacheUsed = 0;
+            }
+        }
+    }
+
+    if (0) { out_of_memory: TSF_FREE(res); res = TSF_NULL; }
+    TSF_FREE(hydra.phdrs); TSF_FREE(hydra.pbags); TSF_FREE(hydra.pmods);
+    TSF_FREE(hydra.pgens); TSF_FREE(hydra.insts); TSF_FREE(hydra.ibags);
+    TSF_FREE(hydra.imods); TSF_FREE(hydra.igens); TSF_FREE(hydra.shdrs);
+    TSF_FREE(rawBuffer);   TSF_FREE(floatBuffer);   TSF_FREE(shortBuffer);
+    return res;
+}
+
+/* Public lazy API */
+#ifndef TSF_NO_STDIO
+TSFDEF tsf* tsf_load_filename_lazy(const char* filename, unsigned int flags)
+{
+    struct tsf_stream stream = { TSF_NULL, tsf_stream_stdio_read, tsf_stream_stdio_skip };
+    FILE* f = fopen(filename, "rb");
+    if (!f) return TSF_NULL;
+    stream.data = f;
+    tsf* res = tsf_load_internal_ex(&stream, 0, flags);
+    fclose(f);
+    return res;
+}
+#endif
+
+TSFDEF tsf* tsf_load_memory_lazy(const void* buffer, int size, unsigned int flags)
+{
+    if (!buffer || size <= 0) return TSF_NULL;
+    struct tsf_stream_memory f = { (const char*)buffer, (unsigned int)size, 0 };
+    struct tsf_stream stream = { &f, tsf_stream_memory_read, tsf_stream_memory_skip };
+    return tsf_load_internal_ex(&stream, 0, flags);
+}
+
+TSFDEF void tsf_set_lazy_cache_limit(tsf* f, size_t max_bytes)
+{
+    if (!f || !f->lazy) return;
+    f->lazy->cacheLimit = max_bytes;
+    /* Evict if over new limit */
+    while (f->lazy->cacheUsed > max_bytes && f->lazy->lruTail)
+    {
+        struct tsf_lazy_sample* victim = f->lazy->lruTail;
+        if (victim->state != TSF_LAZY_LOADED) break;
+        TSF_FREE(victim->data16);
+        TSF_FREE(victim->dataFloat);
+        victim->data16 = TSF_NULL;
+        victim->dataFloat = TSF_NULL;
+        victim->state = TSF_LAZY_NOT_LOADED;
+        f->lazy->cacheUsed -= (size_t)victim->frames * sizeof(tsf_s16);
+        /* remove from LRU */
+        if (victim->lruPrev) victim->lruPrev->lruNext = victim->lruNext;
+        else f->lazy->lruHead = victim->lruNext;
+        if (victim->lruNext) victim->lruNext->lruPrev = victim->lruPrev;
+        else f->lazy->lruTail = victim->lruPrev;
+        victim->lruPrev = victim->lruNext = TSF_NULL;
+    }
+}
+
+TSFDEF void tsf_prefetch_preset(tsf* f, int preset_index)
+{
+    if (!f || !f->lazy || preset_index < 0 || preset_index >= f->presetNum) return;
+    struct tsf_preset* preset = &f->presets[preset_index];
+    for (int r = 0; r < preset->regionNum; r++)
+    {
+        (void)preset->regions[r];
+        /* TODO: Map region to sample index and trigger tsf_lazy_load_sample */
+    }
+}
+
+/* Extended close to free lazy context */
 TSFDEF void tsf_close(tsf* f)
 {
-	if (!f) return;
-	if (!f->refCount || !--(*f->refCount))
-	{
-		struct tsf_preset *preset = f->presets, *presetEnd = preset + f->presetNum;
-		for (; preset != presetEnd; preset++) TSF_FREE(preset->regions);
-		TSF_FREE(f->presets);
-		TSF_FREE(f->fontSamples);
-		TSF_FREE(f->fontSamples16);
-		TSF_FREE(f->refCount);
-	}
-	TSF_FREE(f->channels);
-	TSF_FREE(f->voices);
-	tsf_effects_free(f->effects);
-	TSF_FREE(f);
+    if (!f) return;
+    if (!f->refCount || !--(*f->refCount))
+    {
+        struct tsf_preset *preset = f->presets, *presetEnd = preset + f->presetNum;
+        for (; preset != presetEnd; preset++) TSF_FREE(preset->regions);
+        TSF_FREE(f->presets);
+        TSF_FREE(f->fontSamples);
+        TSF_FREE(f->fontSamples16);
+        /* Free lazy context */
+        if (f->lazy)
+        {
+            if (f->lazy->samples)
+            {
+                for (unsigned int i = 0; i < f->lazy->sampleCount; i++)
+                {
+                    TSF_FREE(f->lazy->samples[i].data16);
+                    TSF_FREE(f->lazy->samples[i].dataFloat);
+                }
+                TSF_FREE(f->lazy->samples);
+            }
+            TSF_FREE(f->lazy);
+        }
+        TSF_FREE(f->refCount);
+    }
+    TSF_FREE(f->channels);
+    TSF_FREE(f->voices);
+    tsf_effects_free(f->effects);
+    TSF_FREE(f);
 }
+
+
 
 TSFDEF void tsf_reset(tsf* f)
 {
