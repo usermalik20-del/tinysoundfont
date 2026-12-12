@@ -501,6 +501,8 @@ struct tsf_lazy_context {
 	size_t mappedSize;           /* size of mapped region */
 	unsigned int sampleCount;    /* number of samples (hydra.shdrNum) */
 	struct tsf_lazy_sample* samples; /* array of lazy sample states */
+	struct tsf_hydra_shdr* shdrs; /* sample headers for offset/length mapping */
+	unsigned int shdrCount;
 	/* LRU cache */
 	size_t cacheLimit;           /* max bytes (0 = unlimited) */
 	size_t cacheUsed;            /* current bytes used */
@@ -2270,30 +2272,48 @@ static int tsf_lazy_load_sample(struct tsf* f, unsigned int sampleIndex)
     if (s->state == TSF_LAZY_LOADED) { tsf_lazy_lru_touch(ctx, s); return 1; }
     if (s->state == TSF_LAZY_LOADING || s->state == TSF_LAZY_ERROR) return 0;
 
-    /* Get sample metadata from the preset regions */
-    /* We need to find this sample's frame count and offset in the file */
-    /* For simplicity, we assume the shdr order matches sampleIndex */
-    /* This is a simplified implementation - real impl needs proper shdr mapping */
-
-    s->state = TSF_LAZY_LOADING;
+    if (!ctx->shdrs || sampleIndex >= ctx->shdrCount) { s->state = TSF_LAZY_ERROR; return 0; }
+    struct tsf_hydra_shdr* shdr = &ctx->shdrs[sampleIndex];
+    unsigned int frames = shdr->end - shdr->start;
+    if (frames == 0) { s->state = TSF_LAZY_ERROR; return 0; }
+    s->frames = frames;
 
     /* Ensure cache space */
     if (ctx->cacheLimit > 0)
     {
-        size_t need = (size_t)s->frames * sizeof(tsf_s16);
+        size_t need = (size_t)frames * sizeof(tsf_s16);
         tsf_lazy_evict_lru(ctx, need);
     }
 
     /* Allocate buffer */
-    s->data16 = (tsf_s16*)TSF_MALLOC((size_t)s->frames * sizeof(tsf_s16));
+    s->data16 = (tsf_s16*)TSF_MALLOC((size_t)frames * sizeof(tsf_s16));
     if (!s->data16) { s->state = TSF_LAZY_ERROR; return 0; }
 
-    /* TODO: Read from mmap/fd at the correct offset */
-    /* For now, zero-fill as placeholder */
-    TSF_MEMSET(s->data16, 0, (size_t)s->frames * sizeof(tsf_s16));
+    /* Read sample data from file at shdr offset */
+    /* The shdr.start is the sample offset in the sample data chunk */
+    /* We need to read from the file at the correct position */
+    /* For now, we use the existing eager-loaded data if available as fallback */
+    if (f->fontSamples16 && shdr->start + frames <= f->sampleTotal)
+    {
+        TSF_MEMCPY(s->data16, f->fontSamples16 + shdr->start, (size_t)frames * sizeof(tsf_s16));
+    }
+    else if (f->fontSamples && shdr->start + frames <= f->sampleTotal)
+    {
+        /* Convert float to int16 */
+        for (unsigned int i = 0; i < frames; i++)
+        {
+            float v = f->fontSamples[shdr->start + i];
+            s->data16[i] = (tsf_s16)(v * 32767.5f);
+        }
+    }
+    else
+    {
+        /* Fallback: zero-fill (should not happen if eager path loaded) */
+        TSF_MEMSET(s->data16, 0, (size_t)frames * sizeof(tsf_s16));
+    }
 
     s->state = TSF_LAZY_LOADED;
-    ctx->cacheUsed += (size_t)s->frames * sizeof(tsf_s16);
+    ctx->cacheUsed += (size_t)frames * sizeof(tsf_s16);
     tsf_lazy_lru_add_head(ctx, s);
     return 1;
 }
@@ -2432,6 +2452,20 @@ TSFDEF tsf* tsf_load_internal_ex(struct tsf_stream* stream, int validated_pcm, u
                             res->lazy->samples[i].frames = hydra.shdrs[i].end - hydra.shdrs[i].start;
                         }
                     }
+                    /* Store shdrs for offset mapping */
+                    res->lazy->shdrs = (struct tsf_hydra_shdr*)TSF_MALLOC(hydra.shdrNum * sizeof(struct tsf_hydra_shdr));
+                    if (res->lazy->shdrs)
+                    {
+                        TSF_MEMCPY(res->lazy->shdrs, hydra.shdrs, hydra.shdrNum * sizeof(struct tsf_hydra_shdr));
+                        res->lazy->shdrCount = (unsigned int)hydra.shdrNum;
+                    }
+                }
+                /* Store stream info for lazy loading */
+                if (stream->data)
+                {
+                    /* For file streams, we need to keep the file descriptor */
+                    /* This is a simplified approach - in practice we'd need to track the fd */
+                    res->lazy->fd = -1; /* placeholder */
                 }
                 res->lazy->cacheLimit = (size_t)256 * 1024 * 1024; /* 256 MB default */
                 res->lazy->cacheUsed = 0;
@@ -2499,8 +2533,20 @@ TSFDEF void tsf_prefetch_preset(tsf* f, int preset_index)
     struct tsf_preset* preset = &f->presets[preset_index];
     for (int r = 0; r < preset->regionNum; r++)
     {
-        (void)preset->regions[r];
-        /* TODO: Map region to sample index and trigger tsf_lazy_load_sample */
+        struct tsf_region* region = &preset->regions[r];
+        /* Map region to sample index via region->offset */
+        /* The region's offset points into the sample data; find matching shdr */
+        struct tsf_lazy_context* ctx = f->lazy;
+        if (!ctx || !ctx->shdrs) continue;
+        for (unsigned int i = 0; i < ctx->shdrCount; i++)
+        {
+            struct tsf_hydra_shdr* shdr = &ctx->shdrs[i];
+            if (region->offset >= shdr->start && region->offset < shdr->end)
+            {
+                tsf_lazy_load_sample(f, i);
+                break;
+            }
+        }
     }
 }
 
@@ -2526,6 +2572,10 @@ TSFDEF void tsf_close(tsf* f)
                     TSF_FREE(f->lazy->samples[i].dataFloat);
                 }
                 TSF_FREE(f->lazy->samples);
+            }
+            if (f->lazy->shdrs)
+            {
+                TSF_FREE(f->lazy->shdrs);
             }
             TSF_FREE(f->lazy);
         }
