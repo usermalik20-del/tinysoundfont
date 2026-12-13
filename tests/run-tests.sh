@@ -80,4 +80,8 @@ echo "[extra] controller reset, sustain and preset/instrument modulators"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_controllers controllers.c -lm
 /tmp/tsf_controllers $SF2
 if san_compile /tmp/tsf_controllers_san controllers.c; then /tmp/tsf_controllers_san $SF2; fi
+echo "[extra] lazy sample loading: bit-exact eager parity (memory + file mapping)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lazy lazy.c -lm
+/tmp/tsf_lazy $SF2
+if san_compile /tmp/tsf_lazy_san lazy.c; then /tmp/tsf_lazy_san $SF2; fi
 echo "ALL TESTS PASSED"
