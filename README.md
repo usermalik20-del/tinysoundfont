@@ -78,7 +78,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ✅ Poly pressure / aftertouch (CC25)  
 ✅ Portamento / glide (CC65 + glissando)  
 ✅ Sostenuto pedal (CC66)  
-✅ **Lazy sample loading** (metadata-only, LRU cache, background prefetch)  
+✅ **Lazy sample loading** (metadata-only; sample bytes read on demand from caller-owned memory or an owned mmap — bit-identical to eager)  
 ✅ Pitch bend, mod wheel, channel pressure  
 ✅ Bank/program changes, MIDI CC 0–127  
 ✅ Catmull-Rom interpolation (sounds better than linear)  
@@ -93,7 +93,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 - MIDI Tuning Standard (microtonal)
 - Full XG/GS SysEx beyond reverb/chorus macros
 - Per-voice effect sends (effects are global mix)
-- Lazy sample loading — **IMPLEMENTED in `cc61b59`** (metadata-only load, LRU cache, background prefetch)
+- Lazy sample loading — **implemented** (metadata-only load; the smpl chunk is never decoded — the engine taps sample bytes directly from the caller-owned source, so lazy output is bit-identical to eager; `tsf_prefetch_preset` warms the pages a preset will read)
 
 ---
 
@@ -115,8 +115,11 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: `cc61b59` — Phase 3 Lazy Sample Loading**  
-Metadata-only load, samples fault in on first note-on. LRU cache (256 MB default), background prefetch hook. Enables 2 GB+ SoundFonts on mobile.
+**Latest: `4dfd6c5` — Mapped-Memory Lazy Sample Loading (real)**  
+Metadata-only load: the smpl chunk is never decoded, `fontSamples16` points at caller-owned bytes, and lazy output is bit-identical to eager. `tsf_load_filename_lazy` owns its mmap, `tsf_load_memory_lazy` reads from your buffer, `tsf_load_lazy_mapped` takes any source, `tsf_prefetch_preset` warms the pages a preset will read under the advisory `tsf_set_lazy_cache_limit` budget. Residency is managed by the OS — no decode cache, no re-encode. A parity test lane (eager vs lazy-memory vs lazy-file, identical audio) guards it.
+
+**Previous: `cc61b59` — Phase 3 Lazy Sample Loading (superseded)**  
+The first lazy attempt never read the file (empty-buffer copy, zero-fill fallback, silent playback) and was replaced by the mapped-memory design above.
 
 **Previous: `b7692fe` — FluidSynth Parity**  
 Chorus, reverb, LFO waveforms, poly pressure, portamento, sostenuto, GS key shift, GS SysEx. All hardening tests pass.
