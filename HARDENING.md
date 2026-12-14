@@ -200,37 +200,120 @@ modulated. `tsf_voice_lowpass_ramp()` runs once per rendered sample.
     side effects, so KANTA uses it to preload a song's instruments before
     playback (brief C6).
 - The multi-bank test fixture `examples/multibank.sf2` is generated from
-  `florestan-subset.sf2` by `tools/make-multibank-fixture.py` (re-targets one
-  preset to bank 8 / program 24, reusing the original instrument/sample
-  chain). `tests/bank.c` pins the mode table, the melodic/drum fallbacks, the
-  program-change keep-current behaviour, the mode lock/clamp, and the
-  prove-it-first (GS CC0=8 → bank 8).
+  `florestan-subset.sf2` by `tools/make-multibank-fixture.py` (re-targets two
+  presets — Music Box to bank 8 / program 24 and Taiko to the bank 128 /
+  program 0 drum kit — reusing the original instrument/sample chains).
+  `tests/bank.c` pins the mode table, the melodic/drum fallbacks (including the
+  `(128, 0)` kit), the no-kit keep-current behaviour (checked on the kit-less
+  florestan font), the program-change keep-current behaviour, the mode
+  lock/clamp, and the prove-it-first (GS CC0=8 → bank 8).
 
 ## Transpose, tune and user gain (E4)
-- App-owned layers that **survive** CC121, RPN 2 and GM power-on reset:
-  - `tsf_set_master_transpose(f, semitones)` — whole semitones, clamped to
-    −24..+24, whole-instrument. Baked at note-on, so only new notes are
-    affected (FluidSynth parity; held voices keep their pitch).
-  - `tsf_set_master_tune(f, cents)` — fine cents, applied **live**: it
-    re-pitches every sounding voice (the per-channel RPN 2 tuning is still a
-    performance parameter that CC121 clears).
-  - `tsf_channel_set_file_master_transpose(f, ch, 0..127)` — GS `40 00 05`
-    (whole key, melodic channels only).
-  - `tsf_channel_set_file_part_transpose(f, ch, 0..127)` — GS `40 1x 16`
-    (part transpose, melodic channels only). Both are set by the sysex parser
-    (E6); GM reset does not clear them (they are GS file registers, not GM
-    state) — the E6 GS reset (`42 41 12 40 00 00`) does.
-  - `tsf_channel_set_user_gain(f, ch, gain)` — per-channel master-gain
-    multiplier (default 1.0), folded into the note gain in dB.
-- Transpose applies to pitch and region selection only: `playingKey` stays the
-  received key, so note-off, key pressure, portamento and sostenuto always
-  match on the original key (a transpose change can never strand a held
-  note). Drum channels are never transposed. A note whose transposed key
-  lands outside 0..127 is **dropped, not clamped** (FluidSynth behaviour).
-- `tests/transpose.c` (27 checks) pins: master transpose survives CC121, RPN 2
-  and `tsf_reset_channels`; ±24 clamping; +2/−2 ≈ ±200 cents; drum exclusion;
-  drop-not-clamp at both ends; matching on the received key; file-layer
-  survival + 127 clamping; live re-pitching; and the user-gain chain.
+Two distinct ownership classes. **App layers** (the singer's key / tuning /
+gain, set by the host) **survive** CC121, RPN 2 and every system reset
+(GM/GM2/GS/XG). **File layers** (set by the MIDI file's SysEx, E6) are synth
+state: they survive CC121 but are **cleared by every system reset**.
+
+App layers:
+- `tsf_set_master_transpose(f, semitones)` — whole semitones, clamped to
+  −24..+24, whole-instrument. Baked at note-on, so only new notes are affected
+  (FluidSynth parity; held voices keep their pitch).
+- `tsf_set_master_tune(f, cents)` — fine cents, applied **live**: it re-pitches
+  every sounding voice (the per-channel RPN 2 tuning is still a performance
+  parameter that CC121 clears).
+- `tsf_channel_set_user_gain(f, ch, gain)` — per-channel master-gain multiplier
+  (default 1.0), folded into the note gain in dB.
+
+File layers (set by `tsf_sysex`, see E6):
+- `tsf_set_file_master_transpose(f, semitones)` — whole-instrument master
+  transpose (GS `40 00 05` / XG `00 00 06` / universal coarse tuning), clamped
+  to −24..+24.
+- `tsf_channel_set_file_part_transpose(f, ch, semitones)` — per-channel part
+  transpose (GS `40 1x 16` / XG `08 nn 08`), clamped to −24..+24.
+
+Total transpose = app master + file master + file part, applied as a **pitch
+and region-selection layer only**: `playingKey` stays the received key, so
+note-off, key pressure, portamento and sostenuto always match on the original
+key (a transpose change can never strand a held note). Drum channels are never
+transposed. A note whose transposed key lands outside 0..127 is **dropped, not
+clamped** (FluidSynth behaviour).
+
+- `tests/transpose.c` (27 checks) pins: app master transpose survives CC121,
+  RPN 2 and `tsf_reset_channels`; ±24 clamping; +2/−2 ≈ ±200 cents; drum
+  exclusion; drop-not-clamp at both ends; matching on the received key; file
+  master/part transpose (+24 clamp); live re-pitching; and the user-gain chain.
+
+## System Exclusive (E6)
+One entry point covers the Universal, Roland GS DT1 and Yamaha XG messages:
+- `tsf_sysex(tsf* f, const unsigned char* data, int len)` — returns 1 when the
+  message was recognised and acted on, 0 when ignored or invalid (bad
+  checksum, too short, or a manufacturer this engine does not implement).
+  Accepts the payload with **or without** the leading `0xF0` / trailing `0xF7`
+  and accepts any device ID.
+- `tsf_sysex_gs(tsf* f, data, len)` — kept for backward compatibility; it
+  routes an (unframed) GS DT1 payload through `tsf_sysex`.
+
+**Universal (7E / 7F):**
+- GM System On (`7E dd 09 01`) and GM2 System On (`7E dd 09 03`) → set the bank
+  mode (GM / GM2), `tsf_reset_channels`, and clear the file layers.
+  GM System Off (`7E dd 09 02`) → no reset, leaves the mode.
+- Master Volume (`7F dd 04 01`, 14-bit, 16383 = unity) → `fileMasterVolume`.
+- Master Fine Tuning (`7F dd 04 03`, 0x2000 = 0, ±100 cents) →
+  `fileMasterTune`, **re-pitching held voices live**.
+- Master Coarse Tuning (`7F dd 04 04`, 0x40 = 0, whole semitones) →
+  `fileMasterTranspose` (clamped ±24).
+- MIDI Tuning Standard (`7F dd 08 …`) is out of scope: ignored (returns 0).
+
+**GS DT1 (41 dd 42 12 …):** the Roland checksum
+(`(128 − sum(0x42…data) mod 128) mod 128`) is validated; a bad checksum is
+rejected. Reset messages are always handled (they set the mode); every other
+GS parameter is **gated to GS mode** (in GM/GM2/XG it is acknowledged but
+ignored, matching FluidSynth).
+- GS Reset / Mode Off (`40 00 7F 00/7F`) and SC-88 System Mode Set
+  (`00 00 7F 00/01`) → bank mode GS + reset + clear.
+- Master Volume (`40 00 04`, 127 = unity), Master Key Shift (`40 00 05`,
+  0x40 = 0, ±24) and Master Pan (`40 00 06`, 0x40 = centre, `0x00` = no-op).
+- Part parameters (`40 1x P`): the part nibble maps to a channel
+  (`0`→idx 9, `1–9`→idx n−1, `A–F`→idx n): `00`→CC0 (bank MSB), `01`→program
+  change, `15`→Use-for-Rhythm-Part (1/2 = drum: sets the drum flag + program 0),
+  `16`→part key shift (file part transpose, ±24), `19`→CC7, `1C`→CC10,
+  `21`→CC93, `22`→CC91. `30–37` (Tone Modify 1–8) are acknowledged, no action
+  (E12 targets). Multiple data bytes write **consecutive addresses** on the
+  same part.
+  - **The pre-E6 part-nibble bug is fixed:** nibble `0xA` now targets channel
+    11 (idx 10), not channel 16, and the rhythm-part address now acts at all.
+
+**XG (43 1n 4C …):** `1n` = `0x10` (global) or `0x10+(n−1)` (part n).
+- System On / factory reset (`00 00 7E/7F`, data 0) → bank mode XG + reset +
+  clear. Master Volume (`00 00 04`), Master Transpose (`00 00 06`, ±24).
+  Reverb/Chorus type (`02 01 …`) is acknowledged (E10).
+- Part parameters (`08 nn P`, nn = part number 1–15 → idx nn−1): `00`→CC0,
+  `01`→CC32, `02`→program change, `07`→Part Mode (1–5 = drum: sets the drum
+  flag + program 0), `08`→note shift (file part transpose, ±24), `0B`→CC7,
+  `0E`→CC10, `12`→CC93, `13`→CC91. Gated to XG mode.
+- **XG MSB-127/126 drum rule** (in `tsf_bank_for`, E5): with CC0 = 127 (or 126)
+  the bank resolves to the kit (128) on any channel.
+
+**Master bus (render):** after the effects, `fileMasterVolume` (0..1
+multiplier) and `fileMasterPan` (−1..+1 linear crossfade around centre) are
+applied to the fully mixed output. Neutral (vol 1, pan 0) is a no-op, so the
+default render is unchanged; in mono only the volume applies.
+
+**Removed (superseded by E6):** the old per-channel NRPN 127/118 key shift
+(`keyShift`, `tsf_channel_set_keyshift/get_keyshift`) and the old minimal
+`tsf_sysex_gs` stub (which mis-routed `40 1x 01` into `tsf_set_reverb_preset`).
+Transpose is now a pitch layer applied at note-on (the E4 design), so
+note-off always matches on the received key.
+
+- `tests/sysex.c` (163 checks) pins: F0/F7 + unframed framing, checksum +
+  truncation rejection, GM/GM2 On/Off, device-ID acceptance, master volume /
+  fine tuning (live re-pitch) / coarse tuning, MIDI-Tuning-Standard out-of-
+  scope, GS Reset / Mode Off / SC-88, GS master volume / key shift (±24 clamp) /
+  pan (measured vs the centred baseline), the part-nibble map, part program /
+  bank / level / pan / sends, multi-byte writes, Tone-Modify no-op, drum-channel
+  transpose exclusion, the GS and XG mode gates, XG System On, XG master volume
+  / transpose, XG part bank / program / mode / note shift / level / pan / sends,
+  and the XG MSB-127 drum rule.
 
 ## Chorus and reverb
 - `ChorusEffectsSend` (generator 15) and `ReverbEffectsSend` (generator 16) are

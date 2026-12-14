@@ -122,20 +122,20 @@ static void no_stuck_notes(tsf* f)
 static void file_layers(tsf* f)
 {
 	double base = note_pitch(f, 0, 60, 0);
-	tsf_channel_set_file_master_transpose(f, 0, 2);
+	tsf_set_file_master_transpose(f, 2);
 	double fm = note_pitch(f, 0, 60, 0);
 	CHECK(fm > base && (fm - base) > 150.0 && (fm - base) < 250.0, "file master transpose changes the pitch");
-	tsf_channel_set_file_master_transpose(f, 0, 0);
+	tsf_set_file_master_transpose(f, 0);
 	tsf_channel_set_file_part_transpose(f, 0, 2);
 	double fp = note_pitch(f, 0, 60, 0);
 	CHECK(fp > base && (fp - base) > 150.0 && (fp - base) < 250.0, "file part transpose changes the pitch");
 	tsf_channel_set_file_part_transpose(f, 0, 0);
-	tsf_channel_set_file_master_transpose(f, 0, 3);
+	tsf_set_file_master_transpose(f, 3);
 	tsf_channel_midi_control(f, 0, 121, 0);
-	CHECK(f->channels->channels[0].fileMasterTranspose == 3, "file master transpose survives CC121");
-	tsf_channel_set_file_master_transpose(f, 0, 500);
-	CHECK(f->channels->channels[0].fileMasterTranspose == 127, "file transpose clamps to 127");
-	tsf_channel_set_file_master_transpose(f, 0, 0);
+	CHECK(f->fileMasterTranspose == 3, "file master transpose survives CC121");
+	tsf_set_file_master_transpose(f, 500);
+	CHECK(f->fileMasterTranspose == 24, "file master transpose clamps to +24");
+	tsf_set_file_master_transpose(f, 0);
 }
 
 static void master_tune_repitches(tsf* f)

@@ -81,6 +81,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ✅ **Lazy sample loading** (metadata-only; sample bytes read on demand from caller-owned memory or an owned mmap — bit-identical to eager)  
 ✅ Pitch bend, mod wheel, channel pressure  
 ✅ Bank/program changes, MIDI CC 0–127  
+✅ SysEx: Universal (GM/GM2, master vol/tune), GS DT1, XG (`tsf_sysex`)  
 ✅ Catmull-Rom interpolation (sounds better than linear)  
 ✅ Mono / stereo / unweaved stereo output  
 ✅ Single header, C99, no dependencies  
@@ -91,7 +92,8 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ## Not Supported (Yet)
 
 - MIDI Tuning Standard (microtonal)
-- Full XG/GS SysEx beyond reverb/chorus macros
+- GS Tone Modify 1–8 (`40 1x 30–37`) and the GS/XG reverb/chorus **type**
+  macros (`40 01 xx`, XG `02 01 …`) — acknowledged, not implemented (E10/E12)
 - Per-voice effect sends (effects are global mix)
 - Lazy sample loading — **implemented** (metadata-only load; the smpl chunk is never decoded — the engine taps sample bytes directly from the caller-owned source, so lazy output is bit-identical to eager; `tsf_prefetch_preset` warms the pages a preset will read)
 
@@ -115,8 +117,41 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E4 — App-owned transpose / tune / gain layers**  
-`tsf_set_master_transpose(f, -24..+24)` (whole semitones, new notes only), `tsf_set_master_tune(f, cents)` (fine cents, re-pitches held voices), `tsf_channel_set_file_master_transpose` / `tsf_channel_set_file_part_transpose` (GS 40 00 05 / 40 1x 16, set by the E6 sysex parser) and `tsf_channel_set_user_gain` (per-channel master-gain multiplier). Master + file transpose are baked per-voice at note-on on **non-drum** channels: pitch and region selection use the transposed key, while note-off, key pressure, portamento and sostenuto keep matching on the received key, so a transpose change can never strand a held note; a note whose transposed key lands outside 0..127 is dropped, not clamped. The master layers are app state — they survive CC121, RPN 2 and GM power-on reset (the per-channel RPN 2 tuning is still a performance parameter and CC121-clears as before). `tests/transpose.c` (27 checks) pins survival, clamping, +200/−200 cent movement, drum exclusion, drop-not-clamp, no stuck notes, file-layer survival and live re-pitching. E4 does not change the default render; baselines unchanged (`a585591487d036af` O2 / `5f0a0a29a791fb1c` O0).
+**Latest: E6 — One SysEx entry point: Universal, GS DT1 and XG**  
+`tsf_sysex(f, data, len)` decodes the Universal (GM/GM2 System On/Off, master
+volume / fine + coarse tuning), Roland GS DT1 (GS Reset / Mode Off, SC-88,
+master volume / key-shift / pan, and the part bank / program / rhythm-part /
+key-shift / level / pan / sends with multi-byte writes and checksum validation)
+and Yamaha XG (System On/Off, master volume / transpose, part bank MSB+LSB /
+program / mode / note-shift / volume / pan / sends) messages. GS and XG
+parameters are gated to their mode (FluidSynth parity); the part-nibble map is
+correct (nibble `0xA` → channel 11, the rhythm-part address now acts); XG MSB
+127/126 maps to the drum kit. System messages (GM/GM2 On, GS Reset, SC-88, XG
+On) reset the channels and clear the file layers; the app transpose/tune/gain
+layers survive. A render master bus applies `fileMasterVolume` +
+`fileMasterPan`. `tsf_sysex_gs` remains as a wrapper. The old NRPN 127/118 key
+shift is removed (superseded). `tests/sysex.c` (163 checks) pins framing,
+checksum, mode gating, every listed parameter and the prove-it-first
+part-nibble + rhythm-part behaviour. E6 does not change the default render;
+baselines unchanged (`a585591487d036af` O2 / `5f0a0a29a791fb1c` O0).
+
+**Previous: E4 — App-owned transpose / tune / gain layers**  
+`tsf_set_master_transpose(f, -24..+24)` (whole semitones, new notes only),
+`tsf_set_master_tune(f, cents)` (fine cents, re-pitches held voices) and
+`tsf_channel_set_user_gain` (per-channel master-gain multiplier) are **app**
+layers that survive CC121, RPN 2 and every system reset. The **file** transpose
+layers — `tsf_set_file_master_transpose` (GS 40 00 05 / XG 00 00 06 / universal
+coarse) and `tsf_channel_set_file_part_transpose` (GS 40 1x 16 / XG 08 nn 08) —
+are set by the E6 sysex parser and cleared by system resets (they survive
+CC121). Total transpose = app master + file master + file part, baked per-voice
+at note-on on **non-drum** channels: pitch and region selection use the
+transposed key, while note-off, key pressure, portamento and sostenuto keep
+matching on the received key, so a transpose change can never strand a held
+note; a note whose transposed key lands outside 0..127 is dropped, not clamped.
+`tests/transpose.c` (27 checks) pins survival, ±24 clamping, +200/−200 cent
+movement, drum exclusion, drop-not-clamp, no stuck notes and live re-pitching.
+E4 does not change the default render; baselines unchanged
+(`a585591487d036af` O2 / `5f0a0a29a791fb1c` O0).
 
 **Previous: E5 — Bank select, drum channels and program change (mode-aware)**  
 Bank selection was mode-agnostic (`bank = (CC0<<7)|CC32`, so GS `CC0=8` gave bank 1024 → bank 0). Now `tsf_channel_program_change(f, ch, program)` resolves the preset from a selectable bank mode (`tsf_set_bank_mode`: GS [default], GM, GM2, XG, MMA; `tsf_lock_bank_mode` pins it), the channel's CC0/CC32 and its drum flag, applying the per-mode rules and fallbacks (melodic exact→bank 0→keep current; drum exact kit→(128,kit)→(128,0)). `tsf_resolve_preset(f, msb, lsb, program, is_drum)` is the pure (const) version for preloading a song's instruments (KANTA C6). `tsf_channel_set_presetnumber` is unchanged. New multi-bank fixture `examples/multibank.sf2` (`tools/make-multibank-fixture.py`) + `tests/bank.c` pin the mode table, fallbacks and the prove-it-first (GS CC0=8 → bank 8). E5 does not change the default render, so baselines are unchanged (`a585591487d036af` O2). KANTA-side wiring (CC0/CC32/PC through the JNI, prefetch via `tsf_resolve_preset`) is the follow-on app package.
