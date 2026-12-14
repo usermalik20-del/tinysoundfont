@@ -147,6 +147,36 @@ modulated. `tsf_voice_lowpass_ramp()` runs once per rendered sample.
 - The waveform change moves the audio hash; the aarch64 baselines were
   re-recorded with it (see the follow-up changes section).
 
+## Resets (E3)
+- `tsf_reset_channels(f)` resets every channel **in place** (no free, no
+  allocation) to GM power-on defaults: program 0, bank 0, CC7 = 100,
+  CC10 = 64, CC11 = 127, CC91 = 0, CC93 = 0, pitch-bend range 2, tuning 0,
+  key shift 0, and the drum flag on channel 10 (index 9) only. Only channels
+  that already exist are touched, so a GM System On before the first note is
+  a no-op and later channels take the same power-on defaults from their init.
+  Pedal-held notes are released; actively sounding notes are not ended (that
+  is CC123 / `tsf_reset` territory). CC91 defaults to 0 because FluidSynth's
+  power-on reverb send is 0; a GS-accurate mode may use 40.
+- Because a fresh channel and a reset channel must be the same state,
+  `tsf_channel_init` now starts every channel at the GM power-on values
+  (most visibly CC7 = 100, i.e. the default channel gain is the GM power-on
+  gain rather than full scale). This changes the default output level of any
+  channel that never receives an explicit CC7 — the audio baselines were
+  re-recorded for it.
+- CC121 (ALL_PARAMS_CHANGE) now follows the KANTA reset contract (RP-015
+  6.2.7 with product overrides): it resets pitch bend (centre), channel and
+  poly pressure, CC1, CC11 (to 127), CC64–69 (pedals off, releasing
+  pedal-held notes) and the RPN/NRPN selection — and it **keeps** program,
+  bank, CC7, CC10, CC91–95, CC70–79, pitch-bend range, fine + coarse tuning
+  and key shift. The previous handler wiped volume, pan, bank, tuning,
+  pitch range and key shift, which clobbered app setup on a mid-song CC121.
+- `tsf_channel_set_drum` / `tsf_channel_is_drum` expose the new per-channel
+  drum flag (channel 10 is a drum channel by default); E5 bank/kit
+  resolution consumes it.
+- `tests/resets.c` pins all of the above, including "fresh channel == reset
+  channel" and the CC121 prove-it-first (CC7 = 64 and tuning +3 survive
+  CC121).
+
 ## Chorus and reverb
 - `ChorusEffectsSend` (generator 15) and `ReverbEffectsSend` (generator 16) are
   parsed, and `tsf_channel_set_reverb/set_chorus` plus CC91 / CC93 set per

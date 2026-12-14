@@ -115,7 +115,10 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: `90a531e` + `3046564` — SF2-Spec LFO and Voice Memory Safety**  
+**Latest: E3 — Resets that follow MIDI (GM power-on + CC121)**  
+`tsf_reset_channels(f)` resets every channel in place (no free, no alloc) to GM power-on defaults (program 0, bank 0, CC7 = 100, CC10 = 64, CC11 = 127, CC91 = 0, CC93 = 0, range 2, tuning 0, key shift 0, drum flag only on channel 10); GM System On / GS Reset / XG System On will call it (E6). CC121 (ALL_PARAMS_CHANGE) now follows the KANTA reset contract: it resets pitch bend, channel + poly pressure, CC1, CC11 → 127, CC64–69 (releasing pedal-held notes) and RPN/NRPN, and **keeps** program, bank, CC7, CC10, CC91–95, CC70–79, pitch-bend range, fine/coarse tuning and key shift — the old handler wiped volume, pan, bank, tuning, range and key shift. `tsf_channel_init` now starts channels at the same GM power-on state (most visibly CC7 = 100 instead of full scale), which changes the default level of channels with no explicit CC7; baselines re-recorded (`a585591487d036af` O2 / `5f0a0a29a791fb1c` O0, deterministic). `tsf_channel_set_drum` / `tsf_channel_is_drum` expose the new drum flag (E5 consumes it). `tests/resets.c` pins it, including fresh-channel == reset-channel.
+
+**Previous: `90a531e` + `3046564` — SF2-Spec LFO and Voice Memory Safety**  
 Both LFOs are now the SF2.04 8.1.3 triangles: the raw FreqModLFO/FreqVibLFO value is the absolute frequency in cents (0 = the 8.176 Hz spec default) and the non-spec random/sine low-bit selector is gone (`tests/lfo.c` pins shape, frequency and determinism). Fresh voice slots are zeroed at both allocation sites and channel ownership is assigned before the modulator pass — previously channel-note audio depended on heap garbage in the slot, which the old committed aarch64 baselines had frozen in place. The aarch64 baselines are re-recorded (`5afbf34b0051aa20` O2 / `b285dba62081532c` O0, deterministic across build directories); the CI-platform baselines (x86_64 gcc/clang/stbvorbis/m32, aarch64) need one `record_baseline` workflow pass to re-record after this change.
 
 **Previous: `4dfd6c5` — Mapped-Memory Lazy Sample Loading (real)**  
