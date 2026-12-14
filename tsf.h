@@ -623,10 +623,9 @@ struct tsf_riffchunk { tsf_fourcc id; tsf_u32 size; };
 struct tsf_envelope { float delay, attack, hold, decay, sustain, release, keynumToHold, keynumToDecay; };
 struct tsf_voice_envelope { unsigned char segment, segmentIsExponential : 1, isAmpEnv : 1; short midiVelocity; float level, slope; int samplesUntilNextSegment; struct tsf_envelope parameters; };
 struct tsf_voice_lowpass { double QInv, a0, a1, b1, b2, z1, z2; double ta0, ta1, tb1, tb2; double currentFc; int rampRemaining, rampTotal; TSF_BOOL active; };
-/* Per-voice LFO. The SF2 frequency generator carries the LFO type in its two
- * low bits (0 = random, 1 = sine, 2 = triangle; 3 is undefined and falls back
- * to triangle); the remaining bits are the frequency in 1/1200th of a hertz. */
-struct tsf_voice_lfo { int samplesUntil; float level, delta; int freqCents; unsigned char type; float phase; unsigned int rnd; int rndCount; };
+/* Per-voice LFO. FreqModLFO/FreqVibLFO hold an absolute frequency in cents
+ * (SF2.04 8.1.3); the waveform is fixed by the spec to a triangle for both. */
+struct tsf_voice_lfo { int samplesUntil; float level, delta; int freqCents; };
 
 /* SF2.01 section 8.2 modulator record */
 struct tsf_modulator
@@ -1670,49 +1669,22 @@ static float tsf_voice_interpolate(const tsf* f, double position,
 	return b + 0.5f * x * (c - a + x * (2.0f*a - 5.0f*b + 4.0f*c - d + x * (3.0f*(b-c) + d-a)));
 }
 
-/* freqRaw is the raw generator value: the two low bits select the waveform
- * (SF2.01 8.2.1 LFO type: 0 = random, 1 = sine, 2 = triangle; 3 is undefined
- * and falls back to triangle) and the remaining bits are the frequency. */
-static void tsf_voice_lfo_setup(struct tsf_voice_lfo* e, float delay, int freqRaw, float outSampleRate)
+/* SF2.04 8.1.3: FreqModLFO and FreqVibLFO are absolute cents and the waveform is
+ * fixed by the specification: both LFOs are triangle waves. The generator value is
+ * used as-is; there is no waveform selector in the format. 0 cents is the spec
+ * default frequency (8.176 Hz), not a disabled LFO. */
+static void tsf_voice_lfo_setup(struct tsf_voice_lfo* e, float delay, int freqCents, float outSampleRate)
 {
 	e->samplesUntil = (int)(delay * outSampleRate);
-	e->freqCents = freqRaw & ~3;
-	e->type = (unsigned char)(freqRaw & 3);
-	if (e->type > 2) e->type = 2;
-	e->delta = (4.0f * tsf_cents2Hertz((float)e->freqCents) / outSampleRate);
+	e->freqCents = freqCents;
+	e->delta = (4.0f * tsf_cents2Hertz((float)freqCents) / outSampleRate);
 	e->level = 0;
-	e->phase = 0.0f;
-	e->rnd = 0x9E3779B9u;
-	e->rndCount = 0;
 }
 
 static void tsf_voice_lfo_process(struct tsf_voice_lfo* e, int blockSamples, float outSampleRate)
 {
-	float freqHz;
+	(void)outSampleRate;
 	if (e->samplesUntil > blockSamples) { e->samplesUntil -= blockSamples; return; }
-	if (e->freqCents == 0) return;
-	freqHz = tsf_cents2Hertz((float)e->freqCents);
-	switch (e->type)
-	{
-		case 1: /* sine */
-			e->phase += (float)(2.0 * TSF_PI * freqHz) * (float)blockSamples / outSampleRate;
-			e->phase = fmodf(e->phase, (float)(2.0 * TSF_PI));
-			e->level = (float)TSF_SIN(e->phase);
-			return;
-		case 0: /* random, sample-and-hold: one new value per full period, like FluidSynth */
-		{
-			int period = (int)(outSampleRate / freqHz);
-			if (period < 1) period = 1;
-			if (e->rndCount <= blockSamples)
-			{
-				e->rnd = e->rnd * 1664525u + 1013904223u;
-				e->level = (float)((int)(e->rnd >> 16) & 0xFFFF) / 32768.0f - 1.0f;
-				e->rndCount = period;
-			}
-			else e->rndCount -= blockSamples;
-			return;
-		}
-	}
 	e->level += e->delta * blockSamples;
 	if      (e->level >  1.0f) { e->delta = -e->delta; e->level =  2.0f - e->level; }
 	else if (e->level < -1.0f) { e->delta = -e->delta; e->level = -2.0f - e->level; }

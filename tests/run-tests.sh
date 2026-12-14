@@ -122,6 +122,10 @@ echo "[extra] controller reset, sustain and preset/instrument modulators"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_controllers controllers.c -lm
 /tmp/tsf_controllers $SF2
 if san_ready /tmp/tsf_controllers_san controllers.c; then /tmp/tsf_controllers_san $SF2; fi
+echo "[extra] LFO shape and frequency: SF2 triangles, default 8.176 Hz"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lfo lfo.c -lm
+/tmp/tsf_lfo $SF2
+if san_ready /tmp/tsf_lfo_san lfo.c; then /tmp/tsf_lfo_san $SF2; fi
 echo "[extra] lazy sample loading: bit-exact eager parity (memory + file mapping)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lazy lazy.c -lm
 /tmp/tsf_lazy $SF2
