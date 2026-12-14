@@ -51,7 +51,14 @@ Runtime:
   Adding zero to a null pointer is undefined behaviour, reported by UBSan whenever a font is
   rendered before the first note. The end pointer is now derived only when the voice array exists.
 - `tests/run-tests.sh` honours `$CC`; CI runs the suite with gcc and with clang, both under
-  AddressSanitizer + UndefinedBehaviorSanitizer with leak checking.
+  AddressSanitizer + UndefinedBehaviorSanitizer with leak checking. The suite runs under
+  `set -euo pipefail` and treats every failure as fatal: compile and run are separate commands, so a
+  header that does not compile fails the *first* lane instead of printing errors and continuing, and a
+  sanitizer lane that cannot compile fails the run unless `TSF_SKIP_SAN=1` was set explicitly (each skip
+  prints `SKIPPED (TSF_SKIP_SAN=1)` so a log cannot imply coverage it did not have). Under `CI=true` a
+  missing audio baseline fails the lane; `TSF_RECORD_BASELINE=1` (workflow input `record_baseline`)
+  prints `RECORD` instead, and `tests/baselines/record-from-log.py` turns those lines into baseline files.
+  See `tests/baselines/README.md`.
 - The gcc CI job asserts the valid-font audio hash against the upstream v0.9 reference
   (`d77c557477edc394`) and the valid-MIDI message hash against `f5b1513f9f7e8e13`, so a silent
   change in audio output or MIDI parsing fails the build instead of only being printed.

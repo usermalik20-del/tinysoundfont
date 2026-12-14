@@ -9,8 +9,27 @@
 
 so a regression on one architecture does not have to fail another. The hash is a
 strict equality check once a file exists; without a file the suite prints
-`RECORD: <file> does not exist yet - audio hash is <hash>` and passes, so a new
-platform can be recorded from a CI log in one run.
+`RECORD: <file> does not exist yet - audio hash is <hash>` and passes **outside
+CI only**. Under `CI=true` a missing baseline fails the lane unless
+`TSF_RECORD_BASELINE=1` is set, so a lane can never go green on a reference that
+does not exist. A header that does not compile now fails the first lane: the
+suite runs under `set -euo pipefail`, compile and run are separate lines, and a
+sanitizer lane that cannot compile is fatal unless `TSF_SKIP_SAN=1` was set
+explicitly (each skip prints `SKIPPED (TSF_SKIP_SAN=1)`).
+
+## Recording a new reference
+
+1. Dispatch the hardening workflow with `record_baseline` enabled (it sets
+   `TSF_RECORD_BASELINE=1`), or run one lane locally with the same variables:
+
+   ```sh
+   TSF_RECORD_BASELINE=1 TSF_SKIP_SAN=1 bash tests/run-tests.sh
+   ```
+
+2. Copy each printed `RECORD: <file> ... audio hash is <hash>` line into that
+   file, one hash per file with no surrounding text.
+3. Commit the baselines together with the change that altered the audio, and say
+   in the commit message which test proves the new output is intended.
 
 The level of optimization is part of the file name because it changes the
 floating point codegen: `aarch64-gcc-O0` (the only level the local ARM64

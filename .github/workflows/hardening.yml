@@ -10,10 +10,18 @@ on:
       - quality/*
   pull_request:
   workflow_dispatch:
+    inputs:
+      record_baseline:
+        description: 'Record missing audio baselines instead of failing the lane (prints RECORD)'
+        type: boolean
+        default: false
 
 env:
   # pinned stb_vorbis revision used by the SF3 / Ogg Vorbis lane
   STB_VORBIS_URL: https://raw.githubusercontent.com/nothings/stb/d14d46f6b44456eb88beac58cba833a4135d4c89/stb_vorbis.c
+  # CI runs fail closed on a missing audio baseline unless a dispatch asks to record.
+  CI: 'true'
+  TSF_RECORD_BASELINE: ${{ inputs.record_baseline && '1' || '' }}
 
 jobs:
   sanitizers:
