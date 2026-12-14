@@ -151,6 +151,19 @@ TSFDEF void tsf_close(tsf* f);
 // Stop all playing notes immediately and reset all channel parameters
 TSFDEF void tsf_reset(tsf* f);
 
+/* Reset every channel in place to GM power-on defaults: program 0, bank 0,
+ * CC7 = 100, CC10 = 64, CC11 = 127, CC91 = 0, CC93 = 0, pitch-bend range 2,
+ * tuning 0, key shift 0, and the drum flag on channel 10 (index 9) only.
+ * "In place" means no free and no allocation: only channels that already
+ * exist are touched, so a GM System On before the first note is a no-op and
+ * later channels take the same power-on defaults from their init. Pedal-held
+ * notes are released; actively sounding notes are not ended (use
+ * tsf_channel_note_off_all or tsf_reset for that). GM System On / GS Reset /
+ * XG System On call this (E6). CC91 defaults to 0 because FluidSynth's
+ * power-on reverb send is 0; a GS-accurate mode may use 40.
+ * tsf_reset keeps its full-synth meaning. */
+TSFDEF void tsf_reset_channels(tsf* f);
+
 // Returns the preset index from a bank and preset number, or -1 if it does not exist in the loaded SoundFont
 TSFDEF int tsf_get_presetindex(const tsf* f, int bank, int preset_number);
 
@@ -360,6 +373,10 @@ TSFDEF int tsf_channel_set_sostenuto(tsf* f, int channel, int flag_sostenuto);
  * the channel, -100..+100 semitones. */
 TSFDEF int tsf_channel_set_keyshift(tsf* f, int channel, int semitones);
 TSFDEF int tsf_channel_get_keyshift(tsf* f, int channel);
+/* Drum-channel flag. Channel 10 (index 9) is a drum channel by default and
+ * after every tsf_reset_channels; E5 bank/kit resolution consumes the flag. */
+TSFDEF int tsf_channel_set_drum(tsf* f, int channel, int on);
+TSFDEF int tsf_channel_is_drum(tsf* f, int channel);
 
 #ifdef __cplusplus
 #  undef CPP_DEFAULT0
@@ -739,6 +756,7 @@ struct tsf_channel
 	int fromKey;          /* last note-on key of this channel (-1 = none) */
 	int nrpnMsb, nrpnLsb;
 	unsigned char nrpnActive;
+	unsigned char drumFlag;     /* E3: drum-channel flag. GM power-on sets it on channel 10 (index 9) only; E5 bank/kit resolution consumes it. */
 	unsigned char cc[128];      /* last value of every MIDI continuous controller */
 	unsigned char chanPressure; /* MIDI channel pressure (0..127) */
 	unsigned char keyPressure[128]; /* last CC25 value per key (0..127) */
@@ -2459,6 +2477,50 @@ TSFDEF void tsf_reset(tsf* f)
 	if (f->channels) { TSF_FREE(f->channels); f->channels = TSF_NULL; }
 }
 
+TSFDEF void tsf_reset_channels(tsf* f)
+{
+	int i, j, preset_index;
+	if (!f || !f->channels) return;
+	for (i = 0; i < f->channels->channelNum; i++)
+	{
+		struct tsf_channel* c = &f->channels->channels[i];
+		/* All channels already exist here, so the setters below never grow
+		 * the channel array and c stays valid across the calls. */
+		c->bank = 0;
+		preset_index = tsf_get_presetindex(f, 0, 0);
+		if (preset_index == -1) preset_index = tsf_get_presetindex(f, 128, 0);
+		if (preset_index != -1) c->presetIndex = (unsigned short)preset_index;
+		/* CC7 = 100, CC10 = 64, CC11 = 127, applied through the setters so
+		 * sounding voices follow the new state. */
+		c->midiVolume = (100 << 7);
+		c->midiPan = (64 << 7);
+		c->midiExpression = 16383;
+		tsf_channel_set_volume(f, i, TSF_POWF((c->midiVolume / 16383.0f) * (c->midiExpression / 16383.0f), 3.0f));
+		tsf_channel_set_pan(f, i, c->midiPan / 16383.0f);
+		/* CC91 = 0, CC93 = 0 (FluidSynth power-on sends are 0) */
+		tsf_channel_set_reverb(f, i, 0.0f);
+		tsf_channel_set_chorus(f, i, 0.0f);
+		/* pitch-bend range 2, tuning 0, key shift 0, pitch bend centre */
+		tsf_channel_set_pitchrange(f, i, 2.0f);
+		tsf_channel_set_tuning(f, i, 0);
+		tsf_channel_set_keyshift(f, i, 0);
+		tsf_channel_set_pitchwheel(f, i, 8192);
+		/* pedals off: call the setters (not a plain flag write) so
+		 * pedal-held notes are released */
+		tsf_channel_set_sustain(f, i, 0);
+		tsf_channel_set_sostenuto(f, i, 0);
+		c->portamentoTimeMs = 0;
+		c->fromKey = -1;
+		c->midiRPN = 0xFFFF; c->nrpnMsb = c->nrpnLsb = 0; c->nrpnActive = 0; c->midiData = 0;
+		/* every other CC to its power-on value; per-key poly pressure to 0 */
+		for (j = 0; j < 128; j++) { c->cc[j] = 0; c->keyPressure[j] = 0; }
+		c->cc[7] = 100; c->cc[10] = 64; c->cc[11] = 127;
+		c->chanPressure = 0;
+		/* drum flag: channel 10 (index 9) only */
+		c->drumFlag = (i == 9);
+	}
+}
+
 TSFDEF int tsf_get_presetindex(const tsf* f, int bank, int preset_number)
 {
 	const struct tsf_preset *presets;
@@ -3098,7 +3160,8 @@ static struct tsf_channel* tsf_channel_init(tsf* f, int channel)
 		struct tsf_channel* c = &f->channels->channels[i];
 		c->presetIndex = c->bank = 0;
 		c->pitchWheel = c->midiPan = 8192;
-		c->midiVolume = c->midiExpression = 16383;
+		c->midiVolume = (100 << 7);     /* CC7 = 100 (GM power-on) */
+		c->midiExpression = 16383;      /* CC11 = 127 (full) */
 		c->midiRPN = 0xFFFF;
 		c->midiData = c->sustain = 0;
 		c->sostenuto = 0;
@@ -3108,13 +3171,18 @@ static struct tsf_channel* tsf_channel_init(tsf* f, int channel)
 		c->nrpnMsb = c->nrpnLsb = 0;
 		c->nrpnActive = 0;
 		c->panOffset = 0.0f;
-		c->gainDB = 0.0f;
+		/* GM power-on gain for CC7=100 / CC11=127 through the CC7/CC11 curve
+		 * (same curve TCMC_SET_VOLUME uses), so a fresh channel is as loud as
+		 * a reset one. */
+		c->gainDB = tsf_gainToDecibels(TSF_POWF((c->midiVolume / 16383.0f) * (c->midiExpression / 16383.0f), 3.0f));
 		c->pitchRange = 2.0f;
 		c->tuning = 0.0f;
 		c->reverbSend = 0.0f;
 		c->chorusSend = 0.0f;
 		c->chanPressure = 0;
+		c->drumFlag = (i == 9);  /* channel 10 (index 9) is the drum channel by default */
 		{ int j; for (j = 0; j < 128; j++) { c->cc[j] = 0; c->keyPressure[j] = 0; } }
+		c->cc[7] = 100; c->cc[10] = 64; c->cc[11] = 127;  /* GM power-on CC values */
 	}
 	return &f->channels->channels[channel];
 }
@@ -3373,27 +3441,29 @@ TSFDEF int tsf_channel_midi_control(tsf* f, int channel, int controller, int con
 		case  93 /*CHORUS_SEND*/     : tsf_channel_set_chorus(f, channel, control_value / 127.0f); return 1;
 		case 120 /*ALL_SOUND_OFF*/   : tsf_channel_sounds_off_all(f, channel); return 1;
 		case 123 /*ALL_NOTES_OFF*/   : tsf_channel_note_off_all(f, channel);   return 1;
-		case 121 /*ALL_CTRL_OFF*/    :
-			/* Reset performance sources and release pedal-held notes. */
-			c->cc[1] = c->cc[64] = c->cc[65] = 0;
+		case 121 /*ALL_PARAMS_CHANGE*/ :
+			/* RP-015 6.2.7, KANTA reset contract: performance sources reset,
+			 * instrument setup preserved.
+			 *  Reset: pitch bend (centre), channel + poly pressure, CC1,
+			 *  CC11 (->127), CC64-69 (pedals off, releasing pedal-held notes),
+			 *  RPN/NRPN selection (->null).
+			 *  Keep: program, bank, CC7, CC10, CC91-95, CC70-79, pitch-bend
+			 *  range, fine + coarse tuning, key shift. */
+			{ int j;
+			c->cc[1] = 0;
 			c->chanPressure = 0;
-			tsf_channel_set_sustain(f, channel, 0);
+			for (j = 0; j < 128; j++) c->keyPressure[j] = 0;  /* poly pressure */
+			c->midiExpression = 16383;                        /* CC11 -> 127 (full) */
+			for (j = 64; j <= 69; j++) c->cc[j] = 0;         /* pedals off */
+			c->portamentoTimeMs = 0;                          /* CC65 is in the CC64-69 range */
+			c->midiRPN = 0xFFFF; c->nrpnMsb = c->nrpnLsb = 0; /* RPN/NRPN -> null */
+			c->nrpnActive = 0; c->midiData = 0;
+			tsf_channel_set_pitchwheel(f, channel, 8192);     /* pitch bend centre */
+			tsf_channel_set_sustain(f, channel, 0);           /* release pedal-held notes */
 			tsf_channel_set_sostenuto(f, channel, 0);
-			tsf_channel_set_pitchwheel(f, channel, 8192);
-			c->midiVolume = c->midiExpression = 16383;
-			c->midiPan = 8192;
-			c->bank = 0;
-			c->midiRPN = 0xFFFF;
-			c->midiData = 0;
-			c->portamentoTimeMs = 0;
-			c->keyShift = 0;
-			c->fromKey = -1;
-			c->nrpnMsb = c->nrpnLsb = 0;
-			c->nrpnActive = 0;
-			tsf_channel_set_volume(f, channel, 1.0f);
-			tsf_channel_set_pan(f, channel, 0.5f);
-			tsf_channel_set_pitchrange(f, channel, 2.0f);
-			tsf_channel_set_tuning(f, channel, 0);
+			/* CC11 changed -> re-apply the volume curve with the KEPT CC7. */
+			tsf_channel_set_volume(f, channel, TSF_POWF((c->midiVolume / 16383.0f) * (c->midiExpression / 16383.0f), 3.0f));
+			}
 			return 1;
 	}
 	return 1;
@@ -3565,6 +3635,20 @@ TSFDEF int tsf_channel_get_keyshift(tsf* f, int channel)
 {
 	struct tsf_channel* c = tsf_channel_init(f, channel);
 	return (c ? c->keyShift : 0);
+}
+
+TSFDEF int tsf_channel_set_drum(tsf* f, int channel, int on)
+{
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	if (!c) return 0;
+	c->drumFlag = (unsigned char)(on != 0);
+	return 1;
+}
+
+TSFDEF int tsf_channel_is_drum(tsf* f, int channel)
+{
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	return (c ? (int)c->drumFlag : 0);
 }
 
 /* GS reverb presets from Roland SC-88/88Pro documentation.
