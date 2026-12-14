@@ -18,12 +18,14 @@
 #include "tsf.h"
 
 static int checks = 0, failures = 0;
-static void CHECK(int cond, const char* msg)
-{
-	checks++;
-	if (!cond) { failures++; printf("FAIL: %s\n", msg); }
-	else printf("ok: %s\n", msg);
-}
+/* Macro (not a function) so it does not collide with stb_vorbis's 1-arg CHECK
+ * macro, which the SF3/Ogg CI lane force-includes via -include. Same shape as
+ * the other test files. */
+#define CHECK(cond, msg) do { \
+	checks++; \
+	if (cond) printf("ok: %s\n", msg); \
+	else { failures++; printf("FAIL: %s\n", msg); } \
+} while (0)
 
 /* 256 frames. The default output mode is stereo interleaved, so one render
  * block is 256 frames x 2 channels = 512 floats; the buffer must be sized for

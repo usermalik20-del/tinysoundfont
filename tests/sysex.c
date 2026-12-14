@@ -394,18 +394,19 @@ static void gs_global(tsf* f)
 	 * source's own L/R balance does not matter. */
 	{
 		tsf_channel_set_presetnumber(f, 0, 24, 0);
-		float L, R, L0, R0;
-		note_peaks_lr(f, 0, 60, &L, &R);
-		L0 = L; R0 = R;
-		CHECK(L0 > 0.01f && R0 > 0.01f, "centred note produces L and R audio");
+		/* pl/pr (peak left/right); L and R are macros in the SF3/stb_vorbis path. */
+		float pl, pr, pl0, pr0;
+		note_peaks_lr(f, 0, 60, &pl, &pr);
+		pl0 = pl; pr0 = pr;
+		CHECK(pl0 > 0.01f && pr0 > 0.01f, "centred note produces left and right audio");
 		int v = { 0x41 };
 		CHECK(dt1_raw(f, 0x40, 0x00, 0x06, &v, 1) == 1, "GS master pan 0x41");
-		note_peaks_lr(f, 0, 60, &L, &R);
-		CHECK(L < L0 * 0.997f && R > R0 * 1.003f, "GS pan 0x41 lowers L and raises R vs centre");
+		note_peaks_lr(f, 0, 60, &pl, &pr);
+		CHECK(pl < pl0 * 0.997f && pr > pr0 * 1.003f, "GS pan 0x41 lowers left and raises right vs centre");
 		v = 0x3F;
 		CHECK(dt1_raw(f, 0x40, 0x00, 0x06, &v, 1) == 1, "GS master pan 0x3F");
-		note_peaks_lr(f, 0, 60, &L, &R);
-		CHECK(L > L0 * 1.003f && R < R0 * 0.997f, "GS pan 0x3F raises L and lowers R vs centre");
+		note_peaks_lr(f, 0, 60, &pl, &pr);
+		CHECK(pl > pl0 * 1.003f && pr < pr0 * 0.997f, "GS pan 0x3F raises left and lowers right vs centre");
 		v = 0x40;
 		CHECK(dt1_raw(f, 0x40, 0x00, 0x06, &v, 1) == 1, "GS master pan 0x40 centre");
 		CHECK(f->fileMasterPan == 0.0f, "GS pan 0x40 stores centre");
