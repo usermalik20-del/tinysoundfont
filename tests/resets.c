@@ -24,10 +24,14 @@ static int g_fail = 0;
 
 static float gm_default_volume(void)
 {
-	/* The GM power-on gain this engine produces for CC7=100 / CC11=127
-	 * through the CC7/CC11 volume curve. */
-	return tsf_decibelsToGain(tsf_gainToDecibels(
-		TSF_POWF(((100 << 7) / 16383.0f) * (16383.0f / 16383.0f), 3.0f)));
+	/* The GM power-on gain this engine produces for CC7=100 / CC11=127 through
+	 * the E8 SF2/FluidSynth curve: each CC contributes min(96, -40*log10(cc/127))
+	 * dB and the two terms add. (CC11=127 -> full -> 0 dB.) */
+	double vol = (100 << 7) / 16383.0;
+	double expr = 16383.0 / 16383.0;
+	double a = -40.0 * log10(vol); if (a < 0.0) a = 0.0; else if (a > 96.0) a = 96.0;
+	double b = -40.0 * log10(expr); if (b < 0.0) b = 0.0; else if (b > 96.0) b = 96.0;
+	return tsf_decibelsToGain(-(float)(a + b));
 }
 
 /* Prove CC121 keeps CC7 and tuning (E3 "prove it first"). */
