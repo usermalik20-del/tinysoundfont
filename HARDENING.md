@@ -315,6 +315,36 @@ note-off always matches on the received key.
   / transpose, XG part bank / program / mode / note shift / level / pan / sends,
   and the XG MSB-127 drum rule.
 
+## Level curves (E8)
+By default the engine uses the SF2 / FluidSynth perceptual level curves (this
+changed the default audio — the CI baselines were re-recorded for E8):
+
+- **Velocity attenuation** = `min(96, -40*log10(vel))` dB (was the linear
+  `20*log10(1/vel)`). Velocity 127→half is a 12.04 dB step, matching FluidSynth
+  instead of the old 6.02 dB.
+- **CC7 and CC11** each contribute `min(96, -40*log10(cc/127))` dB and the two
+  terms **add** (was the cubed `20*log10((CC7*CC11))^3)`). CC7 half is a
+  12.04 dB step instead of 18.06 dB.
+- **Initial attenuation** generator is scaled by **0.4** (EMU) so a preset's
+  `InitialAttenuation` does not dominate the mix.
+
+All three apply at note-on to the voice's `noteGainDB` (the channel CC7/CC11
+gain is folded in there by the channel setup); changing CC7/CC11 re-levels the
+channel and every sounding voice on that channel.
+
+`tsf_set_compat(f, TSF_COMPAT_CLASSIC_CURVES)` restores the pre-E8 curves
+(linear velocity, cubed CC7*CC11, unscaled initial attenuation) for existing
+mixes that were calibrated against them. `tsf_set_compat(f, 0)` restores the
+SF2 / FluidSynth defaults. The low-level `tsf_channel_set_volume` still sets the
+channel gain directly from a linear 0..1 value (20*log10) — it is the primitive
+the CC7/CC11 path now composes over.
+
+CC7/CC11 are 14-bit: the engine stores `vol = CC7<<7` (low bits stay 0) and
+`expr = (CC11<<7)|127` (low bits start at 127), so CC=127 is full scale and the
+other values are ~cc/127. `tests/levels.c` (16 checks) pins each curve at the
+clean half-scale anchor (12.04 / 18.06 / 6.02 dB), the CC7+CC11 additivity, the
+0.4 attenuation scale, the compat round-trip, and the GS part-level → CC7 routing.
+
 ## Chorus and reverb
 - `ChorusEffectsSend` (generator 15) and `ReverbEffectsSend` (generator 16) are
   parsed, and `tsf_channel_set_reverb/set_chorus` plus CC91 / CC93 set per

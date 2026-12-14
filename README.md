@@ -80,6 +80,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ✅ Sostenuto pedal (CC66)  
 ✅ **Lazy sample loading** (metadata-only; sample bytes read on demand from caller-owned memory or an owned mmap — bit-identical to eager)  
 ✅ Pitch bend, mod wheel, channel pressure  
+✅ SF2/FluidSynth level curves (velocity, CC7/CC11, initial attenuation)  
 ✅ Bank/program changes, MIDI CC 0–127  
 ✅ SysEx: Universal (GM/GM2, master vol/tune), GS DT1, XG (`tsf_sysex`)  
 ✅ Catmull-Rom interpolation (sounds better than linear)  
@@ -117,7 +118,21 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E6 — One SysEx entry point: Universal, GS DT1 and XG**  
+**Latest: E8 — Levels like SF2 and FluidSynth**  
+The default level curves now follow the SF2 spec / FluidSynth: velocity
+attenuation is `min(96, -40*log10(vel))` (was the linear `20*log10(1/vel)`);
+CC7 and CC11 each contribute `min(96, -40*log10(cc/127))` dB and the two terms
+**add** (was the cubed `20*log10((CC7*CC11))^3)`); and the preset
+`InitialAttenuation` generator is scaled by **0.4** (EMU). This changes the
+default audio, so the CI baselines were re-recorded.
+`tsf_set_compat(f, TSF_COMPAT_CLASSIC_CURVES)` restores the pre-E8 curves for
+mixes already calibrated against them (`tsf_set_compat(f, 0)` restores the
+SF2/FluidSynth defaults). `tsf_channel_set_volume` still sets the channel gain
+directly from a linear 0..1 value. `tests/levels.c` (16 checks) pins each curve
+at the half-scale anchor (12.04 / 18.06 / 6.02 dB), the CC7+CC11 additivity, the
+0.4 attenuation scale, the compat round-trip and the GS part-level → CC7 routing.
+
+**Previous: E6 — One SysEx entry point: Universal, GS DT1 and XG**  
 `tsf_sysex(f, data, len)` decodes the Universal (GM/GM2 System On/Off, master
 volume / fine + coarse tuning), Roland GS DT1 (GS Reset / Mode Off, SC-88,
 master volume / key-shift / pan, and the part bank / program / rhythm-part /

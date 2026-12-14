@@ -143,6 +143,10 @@ echo "[extra] SysEx: Universal / GS DT1 / XG (E6)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_sysex sysex.c -lm
 /tmp/tsf_sysex ../examples/multibank.sf2
 if san_ready /tmp/tsf_sysex_san sysex.c; then /tmp/tsf_sysex_san ../examples/multibank.sf2; fi
+echo "[extra] level curves: SF2/FluidSynth velocity, CC7/CC11, initial attenuation (E8)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_levels levels.c -lm
+/tmp/tsf_levels $SF2
+if san_ready /tmp/tsf_levels_san levels.c; then /tmp/tsf_levels_san $SF2; fi
 echo "[extra] lazy sample loading: bit-exact eager parity (memory + file mapping)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lazy lazy.c -lm
 /tmp/tsf_lazy $SF2

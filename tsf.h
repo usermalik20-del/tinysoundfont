@@ -385,6 +385,19 @@ TSFDEF int tsf_set_master_tune(tsf* f, float cents);
 TSFDEF int tsf_set_file_master_transpose(tsf* f, int semitones);
 TSFDEF int tsf_channel_set_file_part_transpose(tsf* f, int channel, int semitones);
 TSFDEF int tsf_channel_set_user_gain(tsf* f, int channel, float gain);
+
+/* E8: level-curve compatibility. By default the engine uses the SF2 /
+ * FluidSynth curves: velocity att = min(96, -40*log10(vel)); CC7 and CC11 each
+ * contribute min(96, -40*log10(cc/127)) dB and add; the initial-attenuation
+ * generator is scaled by 0.4 (EMU). tsf_set_compat(f, TSF_COMPAT_CLASSIC_CURVES)
+ * restores the pre-E8 curves (linear velocity, cubed CC7*CC11, unscaled
+ * attenuation) so existing mixes that were calibrated against them keep their
+ * level. */
+enum
+{
+	TSF_COMPAT_CLASSIC_CURVES = 1
+};
+TSFDEF int tsf_set_compat(tsf* f, int flags);
 TSFDEF int tsf_channel_set_pan(tsf* f, int channel, float pan);
 TSFDEF int tsf_channel_set_volume(tsf* f, int channel, float volume);
 TSFDEF int tsf_channel_set_pitchwheel(tsf* f, int channel, int pitch_wheel);
@@ -627,6 +640,11 @@ struct tsf
 	float fileMasterVolume;  /* GS 40 00 04 / XG 00 00 04 / universal 04 01, 1.0 = unity */
 	float fileMasterPan;     /* GS 40 00 06, -1 (full left) .. +1 (full right), 0 = centre */
 
+	/* E8: compatibility flags (tsf_set_compat). 0 (default) = the SF2 /
+	 * FluidSynth level curves. TSF_COMPAT_CLASSIC_CURVES restores the pre-E8
+	 * linear velocity + cubed CC7/CC11 curve and unscaled initial attenuation. */
+	int compatFlags;
+
 	/* Lazy loading */
 	unsigned int lazyFlags;              /* TSF_LOAD_LAZY_SAMPLES | TSF_LOAD_PREFETCH_NEXT */
 	struct tsf_lazy_context* lazy;       /* NULL if not lazy mode */
@@ -855,6 +873,8 @@ static float tsf_timecents2Secsf(float timecents) { return TSF_POWF(2.0f, timece
 static float tsf_cents2Hertz(float cents) { return 8.176f * TSF_POWF(2.0f, cents / 1200.0f); }
 static float tsf_decibelsToGain(float db) { return (db > -100.f ? TSF_POWF(10.0f, db * 0.05f) : 0); }
 static float tsf_gainToDecibels(float gain) { return (gain <= .00001f ? -100.f : (float)(20.0 * TSF_LOG10(gain))); }
+static float tsf_channel_gaindb_from_cc(tsf* f, unsigned short vol, unsigned short expr); /* E8 */
+static void tsf_channel_apply_gaindb(tsf* f, int channel, float newGainDB); /* E8 */
 
 static TSF_BOOL tsf_riffchunk_read(struct tsf_riffchunk* parent, struct tsf_riffchunk* chunk, struct tsf_stream* stream)
 {
@@ -2267,6 +2287,7 @@ static tsf* tsf_load_internal_ex(struct tsf_stream* stream, int validated_pcm, c
 			res->outSampleRate = 44100.0f;
 			res->bankMode = TSF_BANK_GS; res->bankModeLocked = 0;
 			res->fileMasterVolume = 1.0f; /* every other E6 file layer defaults to 0 via the memset */
+			res->compatFlags = 0;         /* E8: SF2/FluidSynth level curves by default */
 			res->fontSamples = floatBuffer;
 			res->fontSamples16 = shortBuffer;
 			res->sampleTotal = sampleCount;
@@ -2588,7 +2609,7 @@ TSFDEF void tsf_reset_channels(tsf* f)
 		c->midiVolume = (100 << 7);
 		c->midiPan = (64 << 7);
 		c->midiExpression = 16383;
-		tsf_channel_set_volume(f, i, TSF_POWF((c->midiVolume / 16383.0f) * (c->midiExpression / 16383.0f), 3.0f));
+		tsf_channel_apply_gaindb(f, i, tsf_channel_gaindb_from_cc(f, c->midiVolume, c->midiExpression));
 		tsf_channel_set_pan(f, i, c->midiPan / 16383.0f);
 		/* CC91 = 0, CC93 = 0 (FluidSynth power-on sends are 0) */
 		tsf_channel_set_reverb(f, i, 0.0f);
@@ -2793,7 +2814,16 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		voice->modVelocity = (unsigned char)midiVelocity;
 		voice->modPitchCents = 0.0f;
 		voice->modChorusSend = voice->modReverbSend = 0.0f;
-		voice->noteGainDB = f->globalGainDB - region->attenuation - tsf_gainToDecibels(1.0f / vel);
+		/* E8: velocity attenuation = min(96, -40*log10(vel)) (SF2 / FluidSynth);
+		 * the initial-attenuation generator is scaled by 0.4 (EMU). Classic
+		 * compat restores the old linear velocity and unscaled attenuation. */
+		{
+			float velAtt, attScale;
+			if (f->compatFlags & TSF_COMPAT_CLASSIC_CURVES) { velAtt = tsf_gainToDecibels(1.0f / vel); attScale = 1.0f; }
+			else { velAtt = -40.0f * TSF_LOG10(vel); attScale = 0.4f; }
+			if (velAtt < 0.0f) velAtt = 0.0f; else if (velAtt > 96.0f) velAtt = 96.0f;
+			voice->noteGainDB = f->globalGainDB - region->attenuation * attScale - velAtt;
+		}
 
 		// Modulators: evaluated here so the channel setup below already sees the
 		// pitch offset, and the static attenuation is folded into the gain.
@@ -3316,9 +3346,9 @@ static struct tsf_channel* tsf_channel_init(tsf* f, int channel)
 		c->userGain = 1.0f;
 		c->panOffset = 0.0f;
 		/* GM power-on gain for CC7=100 / CC11=127 through the CC7/CC11 curve
-		 * (same curve TCMC_SET_VOLUME uses), so a fresh channel is as loud as
-		 * a reset one. */
-		c->gainDB = tsf_gainToDecibels(TSF_POWF((c->midiVolume / 16383.0f) * (c->midiExpression / 16383.0f), 3.0f));
+		 * (E8; same curve TCMC_SET_VOLUME uses), so a fresh channel is as loud
+		 * as a reset one. */
+		c->gainDB = tsf_channel_gaindb_from_cc(f, c->midiVolume, c->midiExpression);
 		c->pitchRange = 2.0f;
 		c->tuning = 0.0f;
 		c->reverbSend = 0.0f;
@@ -3469,6 +3499,47 @@ TSFDEF int tsf_set_master_tune(tsf* f, float cents)
 	return 1;
 }
 
+/* E8: the channel's CC7/CC11 gain in dB (negative = reduction) from the two
+ * 14-bit controller values (16383 = 127). Default curve: each controller
+ * contributes min(96, -40*log10(cc/127)) dB of attenuation and the two add
+ * (SF2 / FluidSynth). TSF_COMPAT_CLASSIC_CURVES restores the old cubed curve. */
+static float tsf_channel_gaindb_from_cc(tsf* f, unsigned short vol, unsigned short expr)
+{
+	if (f->compatFlags & TSF_COMPAT_CLASSIC_CURVES)
+		return tsf_gainToDecibels(TSF_POWF((vol / 16383.0f) * (expr / 16383.0f), 3.0f));
+	float a7 = -40.0f * TSF_LOG10(vol / 16383.0f);
+	float a11 = -40.0f * TSF_LOG10(expr / 16383.0f);
+	if (a7 < 0.0f) a7 = 0.0f; else if (a7 > 96.0f) a7 = 96.0f;
+	if (a11 < 0.0f) a11 = 0.0f; else if (a11 > 96.0f) a11 = 96.0f;
+	return -(a7 + a11);
+}
+
+/* E8: set a channel's gain (dB) and re-level the voices that are already
+ * sounding on it, in one place. No-op when unchanged. */
+static void tsf_channel_apply_gaindb(tsf* f, int channel, float newGainDB)
+{
+	struct tsf_channel* c = &f->channels->channels[channel];
+	float gainDBChange = newGainDB - c->gainDB;
+	struct tsf_voice *v = f->voices, *vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
+	if (gainDBChange == 0.0f) return;
+	for (; v != vEnd; v++)
+		if (v->playingPreset != -1 && v->playingChannel == channel)
+			v->noteGainDB += gainDBChange;
+	c->gainDB = newGainDB;
+}
+
+TSFDEF int tsf_set_compat(tsf* f, int flags)
+{
+	if (!f) return 0;
+	f->compatFlags = flags;
+	/* Re-derive every channel's gain from the now-selected curve so a mode
+	 * switch re-levels the whole instrument (and any sounding voices). */
+	if (f->channels)
+		for (int i = 0; i < f->channels->channelNum; i++)
+			tsf_channel_apply_gaindb(f, i, tsf_channel_gaindb_from_cc(f, f->channels->channels[i].midiVolume, f->channels->channels[i].midiExpression));
+	return 1;
+}
+
 TSFDEF int tsf_set_file_master_transpose(tsf* f, int semitones)
 {
 	if (!f) return 0;
@@ -3514,15 +3585,12 @@ TSFDEF int tsf_channel_set_pan(tsf* f, int channel, float pan)
 
 TSFDEF int tsf_channel_set_volume(tsf* f, int channel, float volume)
 {
-	float gainDB = tsf_gainToDecibels(volume), gainDBChange;
-	struct tsf_voice *v, *vEnd;
 	struct tsf_channel *c = tsf_channel_init(f, channel);
 	if (!c) return 0;
-	if (gainDB == c->gainDB) return 1;
-	for (v = f->voices, vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL, gainDBChange = gainDB - c->gainDB; v != vEnd; v++)
-		if (v->playingPreset != -1 && v->playingChannel == channel)
-			v->noteGainDB += gainDBChange;
-	c->gainDB = gainDB;
+	/* Sets the channel gain directly from a linear 0..1 value (20*log10). This
+	 * is the low-level gain primitive; the CC7/CC11 MIDI path (TCMC_SET_VOLUME)
+	 * uses the E8 perceptual curve instead. */
+	tsf_channel_apply_gaindb(f, channel, tsf_gainToDecibels(volume));
 	return 1;
 }
 
@@ -3706,15 +3774,16 @@ TSFDEF int tsf_channel_midi_control(tsf* f, int channel, int controller, int con
 			tsf_channel_set_pitchwheel(f, channel, 8192);     /* pitch bend centre */
 			tsf_channel_set_sustain(f, channel, 0);           /* release pedal-held notes */
 			tsf_channel_set_sostenuto(f, channel, 0);
-			/* CC11 changed -> re-apply the volume curve with the KEPT CC7. */
-			tsf_channel_set_volume(f, channel, TSF_POWF((c->midiVolume / 16383.0f) * (c->midiExpression / 16383.0f), 3.0f));
+			/* CC11 changed -> re-apply the volume curve with the KEPT CC7 (E8). */
+			tsf_channel_apply_gaindb(f, channel, tsf_channel_gaindb_from_cc(f, c->midiVolume, c->midiExpression));
 			}
 			return 1;
 	}
 	return 1;
 TCMC_SET_VOLUME:
-	//Raising to the power of 3 seems to result in a decent sounding volume curve for MIDI
-	tsf_channel_set_volume(f, channel, TSF_POWF((c->midiVolume / 16383.0f) * (c->midiExpression / 16383.0f), 3.0f));
+	/* E8: CC7 and CC11 each contribute min(96, -40*log10(cc/127)) dB that add
+	 * (SF2 / FluidSynth); TSF_COMPAT_CLASSIC_CURVES restores the old cubed curve. */
+	tsf_channel_apply_gaindb(f, channel, tsf_channel_gaindb_from_cc(f, c->midiVolume, c->midiExpression));
 	return 1;
 TCMC_SET_PAN:
 	tsf_channel_set_pan(f, channel, c->midiPan / 16383.0f);
