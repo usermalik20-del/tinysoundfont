@@ -349,6 +349,15 @@ TSFDEF void tsf_lock_bank_mode(tsf* f, int lock);
  * or -1 when nothing matches (caller keeps the current preset). Used by KANTA
  * to preload a song's instruments before playback. */
 TSFDEF int tsf_resolve_preset(const tsf* f, int bank_msb, int bank_lsb, int program, int is_drum);
+/* E4: app-owned transpose / tune / gain layers (survive CC121 + GS/GM/XG resets).
+ * tsf_set_master_transpose is whole semitones, clamped to -24..+24, applied to
+ * non-drum voices. tsf_set_master_tune is fine cents, re-pitching held voices.
+ * The per-channel file layers are set by the sysex parser (E6) and default 0. */
+TSFDEF int tsf_set_master_transpose(tsf* f, int semitones);
+TSFDEF int tsf_set_master_tune(tsf* f, float cents);
+TSFDEF int tsf_channel_set_file_master_transpose(tsf* f, int channel, int value);
+TSFDEF int tsf_channel_set_file_part_transpose(tsf* f, int channel, int value);
+TSFDEF int tsf_channel_set_user_gain(tsf* f, int channel, float gain);
 TSFDEF int tsf_channel_set_pan(tsf* f, int channel, float pan);
 TSFDEF int tsf_channel_set_volume(tsf* f, int channel, float volume);
 TSFDEF int tsf_channel_set_pitchwheel(tsf* f, int channel, int pitch_wheel);
@@ -581,6 +590,12 @@ struct tsf
 	int bankMode;          /* enum TSFBankMode, defaults to TSF_BANK_GS */
 	int bankModeLocked;    /* E5: when 1, tsf_set_bank_mode / sysex auto-select are ignored */
 
+	/* E4 app-owned layers (survive CC121, GM/GS/XG resets and seeking). master
+	 * transpose is whole semitones (-24..+24), master tune is fine cents. Applied
+	 * to the rendered pitch of non-drum voices only. */
+	int masterTranspose;
+	float masterTune;
+
 	/* Lazy loading */
 	unsigned int lazyFlags;              /* TSF_LOAD_LAZY_SAMPLES | TSF_LOAD_PREFETCH_NEXT */
 	struct tsf_lazy_context* lazy;       /* NULL if not lazy mode */
@@ -712,6 +727,10 @@ struct tsf_preset
 struct tsf_voice
 {
 	int playingPreset, playingKey, playingChannel, heldSustain;
+	/* E4: master + file transpose baked at note-on (0 for drums). Applied to the
+	 * rendered pitch only — playingKey stays the received key so note-off,
+	 * key-pressure, portamento and sostenuto always match on the original key. */
+	int voiceTranspose;
 	struct tsf_region* region;
 	double pitchInputTimecents, pitchOutputFactor;
 	double sourceSamplePosition;
@@ -790,6 +809,9 @@ struct tsf_channel
 	unsigned char cc[128];      /* last value of every MIDI continuous controller */
 	unsigned char chanPressure; /* MIDI channel pressure (0..127) */
 	unsigned char keyPressure[128]; /* last CC25 value per key (0..127) */
+	int fileMasterTranspose; /* E4: GS 40 00 05 (whole key, 0..127), default 0 */
+	int filePartTranspose;   /* E4: GS 40 1x 16 (melodic only, 0..127), default 0 */
+	float userGain;          /* E4: app master-gain multiplier for this channel, default 1.0 */
 };
 
 struct tsf_channels
@@ -1774,9 +1796,12 @@ static void tsf_voice_endquick(tsf* f, struct tsf_voice* v)
 	}
 }
 
-static void tsf_voice_calcpitchratio(struct tsf_voice* v, float pitchShift, float outSampleRate)
+static void tsf_voice_calcpitchratio(struct tsf* f, struct tsf_voice* v, float pitchShift, float outSampleRate)
 {
-	double note = v->playingKey + v->region->transpose + v->region->tune / 100.0 + v->modPitchCents / 100.0;
+	/* v->voiceTranspose (E4 master + file transpose, baked at note-on, 0 for
+	 * drums) shifts the pitch key; playingKey stays the received key for matching.
+	 * f->masterTune is fine cents applied live so re-tuning re-pitches held voices. */
+	double note = v->playingKey + v->voiceTranspose + f->masterTune / 100.0 + v->region->transpose + v->region->tune / 100.0 + v->modPitchCents / 100.0;
 	double adjustedPitch = v->region->pitch_keycenter + (note - v->region->pitch_keycenter) * (v->region->pitch_keytrack / 100.0);
 	if (pitchShift) adjustedPitch += pitchShift;
 	v->pitchInputTimecents = adjustedPitch * 100.0;
@@ -2628,12 +2653,24 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 	if (vel >= 1.0f) midiVelocity = 127;
 	else { int mv = (int)(vel * 127.0f); midiVelocity = (short)mv; }
 
+	// E4: master + file transpose. Drums are never transposed. Applied to pitch and
+	// region selection; note-off matching stays on the received key (playingKey).
+	// A note whose transposed key lands outside 0..127 is dropped, not clamped.
+	int channelTranspose = 0;
+	{
+		int ac = f->channels ? f->channels->activeChannel : -1;
+		if (f->channels && ac >= 0 && ac < f->channels->channelNum && !f->channels->channels[ac].drumFlag)
+			channelTranspose = f->masterTranspose + f->channels->channels[ac].fileMasterTranspose + f->channels->channels[ac].filePartTranspose;
+	}
+	int transposedKey = key + channelTranspose;
+	if (transposedKey < 0 || transposedKey > 127) return 1; // dropped, not clamped
+
 	// Play all matching regions.
 	voicePlayIndex = f->voicePlayIndex++;
 	for (region = f->presets[preset_index].regions, regionEnd = region + f->presets[preset_index].regionNum; region != regionEnd; region++)
 	{
 		struct tsf_voice *voice, *v, *vEnd; TSF_BOOL doLoop; float lowpassFilterQDB, lowpassFc;
-		if (key < region->lokey || key > region->hikey || midiVelocity < region->lovel || midiVelocity > region->hivel) continue;
+		if (transposedKey < region->lokey || transposedKey > region->hikey || midiVelocity < region->lovel || midiVelocity > region->hivel) continue;
 
 	voice = TSF_NULL, v = f->voices, vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
 		if (region->group)
@@ -2700,6 +2737,7 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		voice->region = region;
 		voice->playingPreset = preset_index;
 		voice->playingKey = key;
+		voice->voiceTranspose = channelTranspose;
 		/* Channel ownership: a note played through the channel API belongs to the
 		 * channel the caller just selected (activeChannel); a direct note belongs
 		 * to no channel (-1). Set this before apply_modulators below, which reads
@@ -2757,7 +2795,7 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		}
 		else
 		{
-			tsf_voice_calcpitchratio(voice, 0, f->outSampleRate);
+			tsf_voice_calcpitchratio(f, voice, 0, f->outSampleRate);
 			// The SFZ spec is silent about the pan curve, but a 3dB pan law seems common. This sqrt() curve matches what Dimension LE does; Alchemy Free seems closer to sin(adjustedPan * pi/2).
 			voice->panFactorLeft  = TSF_SQRTF(0.5f - region->pan);
 			voice->panFactorRight = TSF_SQRTF(0.5f + region->pan);
@@ -3159,7 +3197,8 @@ static void tsf_channel_setup_voice(tsf* f, struct tsf_voice* v)
 	float newpan = v->region->pan + c->panOffset;
 	v->playingChannel = f->channels->activeChannel;
 	v->noteGainDB += c->gainDB;
-	tsf_voice_calcpitchratio(v, (c->pitchWheel == 8192 ? c->tuning : ((c->pitchWheel / 16383.0f * c->pitchRange * 2.0f) - c->pitchRange + c->tuning)), f->outSampleRate);
+	if (c->userGain > 0.0f) v->noteGainDB += tsf_gainToDecibels(c->userGain); /* E4 app master gain */
+	tsf_voice_calcpitchratio(f, v, (c->pitchWheel == 8192 ? c->tuning : ((c->pitchWheel / 16383.0f * c->pitchRange * 2.0f) - c->pitchRange + c->tuning)), f->outSampleRate);
 	if      (newpan <= -0.5f) { v->panFactorLeft = 1.0f; v->panFactorRight = 0.0f; }
 	else if (newpan >=  0.5f) { v->panFactorLeft = 0.0f; v->panFactorRight = 1.0f; }
 	else { v->panFactorLeft = TSF_SQRTF(0.5f - newpan); v->panFactorRight = TSF_SQRTF(0.5f + newpan); }
@@ -3202,6 +3241,8 @@ static struct tsf_channel* tsf_channel_init(tsf* f, int channel)
 		c->nrpnMsb = c->nrpnLsb = 0;
 		c->nrpnActive = 0;
 		c->bankMSB = c->bankLSB = 0;
+		c->fileMasterTranspose = c->filePartTranspose = 0;
+		c->userGain = 1.0f;
 		c->panOffset = 0.0f;
 		/* GM power-on gain for CC7=100 / CC11=127 through the CC7/CC11 curve
 		 * (same curve TCMC_SET_VOLUME uses), so a fresh channel is as loud as
@@ -3225,7 +3266,7 @@ static void tsf_channel_applypitch(tsf* f, int channel, struct tsf_channel* c)
 	float pitchShift = (c->pitchWheel == 8192 ? c->tuning : ((c->pitchWheel / 16383.0f * c->pitchRange * 2.0f) - c->pitchRange + c->tuning));
 	for (v = f->voices, vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL; v != vEnd; v++)
 		if (v->playingPreset != -1 && v->playingChannel == channel)
-			tsf_voice_calcpitchratio(v, pitchShift, f->outSampleRate);
+			tsf_voice_calcpitchratio(f, v, pitchShift, f->outSampleRate);
 }
 
 TSFDEF int tsf_channel_set_presetindex(tsf* f, int channel, int preset_index)
@@ -3334,6 +3375,54 @@ TSFDEF void tsf_lock_bank_mode(tsf* f, int lock)
 {
 	if (!f) return;
 	f->bankModeLocked = lock ? 1 : 0;
+}
+
+TSFDEF int tsf_set_master_transpose(tsf* f, int semitones)
+{
+	if (!f) return 0;
+	if (semitones < -24) semitones = -24; else if (semitones > 24) semitones = 24;
+	f->masterTranspose = semitones;
+	/* Transpose is baked at note-on ("only new notes affected"); held voices keep
+	 * their pitch, so there is no re-pitch here. */
+	return 1;
+}
+
+TSFDEF int tsf_set_master_tune(tsf* f, float cents)
+{
+	if (!f) return 0;
+	f->masterTune = cents;
+	/* Tune is applied live, so re-pitch the voices that are already sounding. */
+	if (f->channels)
+		for (int i = 0; i < f->channels->channelNum; i++)
+			tsf_channel_applypitch(f, i, &f->channels->channels[i]);
+	return 1;
+}
+
+TSFDEF int tsf_channel_set_file_master_transpose(tsf* f, int channel, int value)
+{
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	if (!c) return 0;
+	if (value < 0) value = 0; else if (value > 127) value = 127;
+	c->fileMasterTranspose = value;
+	return 1;
+}
+
+TSFDEF int tsf_channel_set_file_part_transpose(tsf* f, int channel, int value)
+{
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	if (!c) return 0;
+	if (value < 0) value = 0; else if (value > 127) value = 127;
+	c->filePartTranspose = value;
+	return 1;
+}
+
+TSFDEF int tsf_channel_set_user_gain(tsf* f, int channel, float gain)
+{
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	if (!c) return 0;
+	if (gain < 0.0f) gain = 0.0f;
+	c->userGain = gain;
+	return 1;
 }
 
 TSFDEF int tsf_channel_set_pan(tsf* f, int channel, float pan)

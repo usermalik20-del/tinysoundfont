@@ -135,6 +135,10 @@ echo "[extra] bank select, drum channels and program change (E5)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_bank bank.c -lm
 /tmp/tsf_bank ../examples/multibank.sf2
 if san_ready /tmp/tsf_bank_san bank.c; then /tmp/tsf_bank_san ../examples/multibank.sf2; fi
+echo "[extra] transpose, tune and user gain layers (E4)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_transpose transpose.c -lm
+/tmp/tsf_transpose $SF2
+if san_ready /tmp/tsf_transpose_san transpose.c; then /tmp/tsf_transpose_san $SF2; fi
 echo "[extra] lazy sample loading: bit-exact eager parity (memory + file mapping)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lazy lazy.c -lm
 /tmp/tsf_lazy $SF2

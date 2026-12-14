@@ -206,6 +206,32 @@ modulated. `tsf_voice_lowpass_ramp()` runs once per rendered sample.
   program-change keep-current behaviour, the mode lock/clamp, and the
   prove-it-first (GS CC0=8 → bank 8).
 
+## Transpose, tune and user gain (E4)
+- App-owned layers that **survive** CC121, RPN 2 and GM power-on reset:
+  - `tsf_set_master_transpose(f, semitones)` — whole semitones, clamped to
+    −24..+24, whole-instrument. Baked at note-on, so only new notes are
+    affected (FluidSynth parity; held voices keep their pitch).
+  - `tsf_set_master_tune(f, cents)` — fine cents, applied **live**: it
+    re-pitches every sounding voice (the per-channel RPN 2 tuning is still a
+    performance parameter that CC121 clears).
+  - `tsf_channel_set_file_master_transpose(f, ch, 0..127)` — GS `40 00 05`
+    (whole key, melodic channels only).
+  - `tsf_channel_set_file_part_transpose(f, ch, 0..127)` — GS `40 1x 16`
+    (part transpose, melodic channels only). Both are set by the sysex parser
+    (E6); GM reset does not clear them (they are GS file registers, not GM
+    state) — the E6 GS reset (`42 41 12 40 00 00`) does.
+  - `tsf_channel_set_user_gain(f, ch, gain)` — per-channel master-gain
+    multiplier (default 1.0), folded into the note gain in dB.
+- Transpose applies to pitch and region selection only: `playingKey` stays the
+  received key, so note-off, key pressure, portamento and sostenuto always
+  match on the original key (a transpose change can never strand a held
+  note). Drum channels are never transposed. A note whose transposed key
+  lands outside 0..127 is **dropped, not clamped** (FluidSynth behaviour).
+- `tests/transpose.c` (27 checks) pins: master transpose survives CC121, RPN 2
+  and `tsf_reset_channels`; ±24 clamping; +2/−2 ≈ ±200 cents; drum exclusion;
+  drop-not-clamp at both ends; matching on the received key; file-layer
+  survival + 127 clamping; live re-pitching; and the user-gain chain.
+
 ## Chorus and reverb
 - `ChorusEffectsSend` (generator 15) and `ReverbEffectsSend` (generator 16) are
   parsed, and `tsf_channel_set_reverb/set_chorus` plus CC91 / CC93 set per
