@@ -50,6 +50,20 @@ Runtime:
 - The voice iterators computed `f->voices + f->voiceNum` while `f->voices` was still NULL.
   Adding zero to a null pointer is undefined behaviour, reported by UBSan whenever a font is
   rendered before the first note. The end pointer is now derived only when the voice array exists.
+- Fresh voice slots (the `tsf_set_max_voices` pre-allocation and the +4 growth realloc)
+  carried heap garbage, and `playingChannel` was only written by `setupVoice` after
+  `apply_modulators` had already read it. Channel notes resolved their channel from garbage:
+  on a fresh mmap that is 0 so they worked, but reallocated growth chunks kept stale values
+  that changed the rendered audio and could steer note-off / sustain scans at the wrong
+  channel. Both allocation sites now zero their slots, and `playingChannel` is assigned in
+  the common setup before the modulator pass (channel notes take the caller's channel,
+  direct notes belong to none). `tests/mod.c` now plays through the channel API, matching
+  how it is meant to be used.
+- Because of that fix (and the SF2 LFO triangle change below), the committed aarch64 audio
+  baselines were re-recorded: the old values had pinned environment-specific garbage.
+  `aarch64-gcc-O2-local` is now `5afbf34b0051aa20` and `aarch64-gcc-O0-local` is
+  `b285dba62081532c`; both are deterministic across build directories. The stale
+  suffix-less `aarch64-gcc-O0.txt` was removed.
 - `tests/run-tests.sh` honours `$CC`; CI runs the suite with gcc and with clang, both under
   AddressSanitizer + UndefinedBehaviorSanitizer with leak checking. The suite runs under
   `set -euo pipefail` and treats every failure as fatal: compile and run are separate commands, so a
@@ -120,6 +134,216 @@ modulated. `tsf_voice_lowpass_ramp()` runs once per rendered sample.
   duplicated. `TSF_DEFAULT_VELOCITY_TO_FILTER 1` enables the 8.4.2 modulator.
 - `tsf_channel_set_pressure()` / `tsf_channel_get_pressure()` were added because
   channel pressure had no way in.
+
+## LFO
+- FreqModLFO / FreqVibLFO hold the absolute LFO frequency in cents (SF2.04
+  8.1.3) and the waveform is fixed by the spec: both LFOs are triangles. The
+  engine no longer reads the low bits as a random / sine / triangle selector
+  (the format has no waveform field), and 0 cents is the spec default
+  frequency (8.176 Hz), not a disabled LFO. `tests/lfo.c` pins the shape
+  (constant-slope triangle with the full +/-1 swing), the frequency taken from
+  the raw generator value, determinism (no random source), and an audible
+  mod-wheel check on every preset with a vibrato target.
+- The waveform change moves the audio hash; the aarch64 baselines were
+  re-recorded with it (see the follow-up changes section).
+
+## Resets (E3)
+- `tsf_reset_channels(f)` resets every channel **in place** (no free, no
+  allocation) to GM power-on defaults: program 0, bank 0, CC7 = 100,
+  CC10 = 64, CC11 = 127, CC91 = 0, CC93 = 0, pitch-bend range 2, tuning 0,
+  key shift 0, and the drum flag on channel 10 (index 9) only. Only channels
+  that already exist are touched, so a GM System On before the first note is
+  a no-op and later channels take the same power-on defaults from their init.
+  Pedal-held notes are released; actively sounding notes are not ended (that
+  is CC123 / `tsf_reset` territory). CC91 defaults to 0 because FluidSynth's
+  power-on reverb send is 0; a GS-accurate mode may use 40.
+- Because a fresh channel and a reset channel must be the same state,
+  `tsf_channel_init` now starts every channel at the GM power-on values
+  (most visibly CC7 = 100, i.e. the default channel gain is the GM power-on
+  gain rather than full scale). This changes the default output level of any
+  channel that never receives an explicit CC7 — the audio baselines were
+  re-recorded for it.
+- CC121 (ALL_PARAMS_CHANGE) now follows the KANTA reset contract (RP-015
+  6.2.7 with product overrides): it resets pitch bend (centre), channel and
+  poly pressure, CC1, CC11 (to 127), CC64–69 (pedals off, releasing
+  pedal-held notes) and the RPN/NRPN selection — and it **keeps** program,
+  bank, CC7, CC10, CC91–95, CC70–79, pitch-bend range, fine + coarse tuning
+  and key shift. The previous handler wiped volume, pan, bank, tuning,
+  pitch range and key shift, which clobbered app setup on a mid-song CC121.
+- `tsf_channel_set_drum` / `tsf_channel_is_drum` expose the new per-channel
+  drum flag (channel 10 is a drum channel by default); E5 bank/kit
+  resolution consumes it.
+- `tests/resets.c` pins all of the above, including "fresh channel == reset
+  channel" and the CC121 prove-it-first (CC7 = 64 and tuning +3 survive
+  CC121).
+
+## Bank select, drum channels and program change (E5)
+- Bank selection was mode-agnostic: CC0/CC32 set `bank = (CC0 << 7) | CC32`, so
+  a GS `CC0=8/CC32=0` produced bank 1024 (no preset) and fell back to bank 0.
+  The new mode-aware resolution uses the channel's `bankMSB`/`bankLSB` (tracked
+  by CC0/CC32), its drum flag and a selectable bank mode:
+  - `tsf_set_bank_mode(f, mode)` / `tsf_lock_bank_mode(f, lock)` — `mode` is
+    `TSF_BANK_GS` (default, matching FluidSynth "gs"), `TSF_BANK_GM`,
+    `TSF_BANK_GM2`, `TSF_BANK_XG`, `TSF_BANK_MMA`. When locked, mode changes
+    (including the sysex auto-select in E6) are ignored.
+  - Melodic bank per mode: GS = CC0 (MSB only, LSB ignored); GM = always 0;
+    GM2 = CC32 (CC0 120 makes the channel a drum channel); XG = CC32 (CC0 64 =
+    SFX voice bank 64, CC0 127 = drum); MMA = CC0*128+CC32.
+  - Drum bank per mode: GS = 128 + CC0 (else 128); GM = 128; GM2 = 128;
+    MMA = 128 + CC0*128 + CC32.
+  - `tsf_channel_program_change(f, ch, program)` resolves the preset via the
+    rules above and, when nothing matches, keeps the current preset (returns
+    0). `tsf_channel_set_presetnumber` is unchanged.
+  - `tsf_resolve_preset(f, bank_msb, bank_lsb, program, is_drum)` is a pure
+    (const) version of the same rules + fallbacks (melodic: exact bank →
+    bank 0 → -1; drum: exact kit → (128, kit) → (128, 0)); it has no channel
+    side effects, so KANTA uses it to preload a song's instruments before
+    playback (brief C6).
+- The multi-bank test fixture `examples/multibank.sf2` is generated from
+  `florestan-subset.sf2` by `tools/make-multibank-fixture.py` (re-targets two
+  presets — Music Box to bank 8 / program 24 and Taiko to the bank 128 /
+  program 0 drum kit — reusing the original instrument/sample chains).
+  `tests/bank.c` pins the mode table, the melodic/drum fallbacks (including the
+  `(128, 0)` kit), the no-kit keep-current behaviour (checked on the kit-less
+  florestan font), the program-change keep-current behaviour, the mode
+  lock/clamp, and the prove-it-first (GS CC0=8 → bank 8).
+
+## Transpose, tune and user gain (E4)
+Two distinct ownership classes. **App layers** (the singer's key / tuning /
+gain, set by the host) **survive** CC121, RPN 2 and every system reset
+(GM/GM2/GS/XG). **File layers** (set by the MIDI file's SysEx, E6) are synth
+state: they survive CC121 but are **cleared by every system reset**.
+
+App layers:
+- `tsf_set_master_transpose(f, semitones)` — whole semitones, clamped to
+  −24..+24, whole-instrument. Baked at note-on, so only new notes are affected
+  (FluidSynth parity; held voices keep their pitch).
+- `tsf_set_master_tune(f, cents)` — fine cents, applied **live**: it re-pitches
+  every sounding voice (the per-channel RPN 2 tuning is still a performance
+  parameter that CC121 clears).
+- `tsf_channel_set_user_gain(f, ch, gain)` — per-channel master-gain multiplier
+  (default 1.0), folded into the note gain in dB.
+
+File layers (set by `tsf_sysex`, see E6):
+- `tsf_set_file_master_transpose(f, semitones)` — whole-instrument master
+  transpose (GS `40 00 05` / XG `00 00 06` / universal coarse tuning), clamped
+  to −24..+24.
+- `tsf_channel_set_file_part_transpose(f, ch, semitones)` — per-channel part
+  transpose (GS `40 1x 16` / XG `08 nn 08`), clamped to −24..+24.
+
+Total transpose = app master + file master + file part, applied as a **pitch
+and region-selection layer only**: `playingKey` stays the received key, so
+note-off, key pressure, portamento and sostenuto always match on the original
+key (a transpose change can never strand a held note). Drum channels are never
+transposed. A note whose transposed key lands outside 0..127 is **dropped, not
+clamped** (FluidSynth behaviour).
+
+- `tests/transpose.c` (27 checks) pins: app master transpose survives CC121,
+  RPN 2 and `tsf_reset_channels`; ±24 clamping; +2/−2 ≈ ±200 cents; drum
+  exclusion; drop-not-clamp at both ends; matching on the received key; file
+  master/part transpose (+24 clamp); live re-pitching; and the user-gain chain.
+
+## System Exclusive (E6)
+One entry point covers the Universal, Roland GS DT1 and Yamaha XG messages:
+- `tsf_sysex(tsf* f, const unsigned char* data, int len)` — returns 1 when the
+  message was recognised and acted on, 0 when ignored or invalid (bad
+  checksum, too short, or a manufacturer this engine does not implement).
+  Accepts the payload with **or without** the leading `0xF0` / trailing `0xF7`
+  and accepts any device ID.
+- `tsf_sysex_gs(tsf* f, data, len)` — kept for backward compatibility; it
+  routes an (unframed) GS DT1 payload through `tsf_sysex`.
+
+**Universal (7E / 7F):**
+- GM System On (`7E dd 09 01`) and GM2 System On (`7E dd 09 03`) → set the bank
+  mode (GM / GM2), `tsf_reset_channels`, and clear the file layers.
+  GM System Off (`7E dd 09 02`) → no reset, leaves the mode.
+- Master Volume (`7F dd 04 01`, 14-bit, 16383 = unity) → `fileMasterVolume`.
+- Master Fine Tuning (`7F dd 04 03`, 0x2000 = 0, ±100 cents) →
+  `fileMasterTune`, **re-pitching held voices live**.
+- Master Coarse Tuning (`7F dd 04 04`, 0x40 = 0, whole semitones) →
+  `fileMasterTranspose` (clamped ±24).
+- MIDI Tuning Standard (`7F dd 08 …`) is out of scope: ignored (returns 0).
+
+**GS DT1 (41 dd 42 12 …):** the Roland checksum
+(`(128 − sum(0x42…data) mod 128) mod 128`) is validated; a bad checksum is
+rejected. Reset messages are always handled (they set the mode); every other
+GS parameter is **gated to GS mode** (in GM/GM2/XG it is acknowledged but
+ignored, matching FluidSynth).
+- GS Reset / Mode Off (`40 00 7F 00/7F`) and SC-88 System Mode Set
+  (`00 00 7F 00/01`) → bank mode GS + reset + clear.
+- Master Volume (`40 00 04`, 127 = unity), Master Key Shift (`40 00 05`,
+  0x40 = 0, ±24) and Master Pan (`40 00 06`, 0x40 = centre, `0x00` = no-op).
+- Part parameters (`40 1x P`): the part nibble maps to a channel
+  (`0`→idx 9, `1–9`→idx n−1, `A–F`→idx n): `00`→CC0 (bank MSB), `01`→program
+  change, `15`→Use-for-Rhythm-Part (1/2 = drum: sets the drum flag + program 0),
+  `16`→part key shift (file part transpose, ±24), `19`→CC7, `1C`→CC10,
+  `21`→CC93, `22`→CC91. `30–37` (Tone Modify 1–8) are acknowledged, no action
+  (E12 targets). Multiple data bytes write **consecutive addresses** on the
+  same part.
+  - **The pre-E6 part-nibble bug is fixed:** nibble `0xA` now targets channel
+    11 (idx 10), not channel 16, and the rhythm-part address now acts at all.
+
+**XG (43 1n 4C …):** `1n` = `0x10` (global) or `0x10+(n−1)` (part n).
+- System On / factory reset (`00 00 7E/7F`, data 0) → bank mode XG + reset +
+  clear. Master Volume (`00 00 04`), Master Transpose (`00 00 06`, ±24).
+  Reverb/Chorus type (`02 01 …`) is acknowledged (E10).
+- Part parameters (`08 nn P`, nn = part number 1–15 → idx nn−1): `00`→CC0,
+  `01`→CC32, `02`→program change, `07`→Part Mode (1–5 = drum: sets the drum
+  flag + program 0), `08`→note shift (file part transpose, ±24), `0B`→CC7,
+  `0E`→CC10, `12`→CC93, `13`→CC91. Gated to XG mode.
+- **XG MSB-127/126 drum rule** (in `tsf_bank_for`, E5): with CC0 = 127 (or 126)
+  the bank resolves to the kit (128) on any channel.
+
+**Master bus (render):** after the effects, `fileMasterVolume` (0..1
+multiplier) and `fileMasterPan` (−1..+1 linear crossfade around centre) are
+applied to the fully mixed output. Neutral (vol 1, pan 0) is a no-op, so the
+default render is unchanged; in mono only the volume applies.
+
+**Removed (superseded by E6):** the old per-channel NRPN 127/118 key shift
+(`keyShift`, `tsf_channel_set_keyshift/get_keyshift`) and the old minimal
+`tsf_sysex_gs` stub (which mis-routed `40 1x 01` into `tsf_set_reverb_preset`).
+Transpose is now a pitch layer applied at note-on (the E4 design), so
+note-off always matches on the received key.
+
+- `tests/sysex.c` (163 checks) pins: F0/F7 + unframed framing, checksum +
+  truncation rejection, GM/GM2 On/Off, device-ID acceptance, master volume /
+  fine tuning (live re-pitch) / coarse tuning, MIDI-Tuning-Standard out-of-
+  scope, GS Reset / Mode Off / SC-88, GS master volume / key shift (±24 clamp) /
+  pan (measured vs the centred baseline), the part-nibble map, part program /
+  bank / level / pan / sends, multi-byte writes, Tone-Modify no-op, drum-channel
+  transpose exclusion, the GS and XG mode gates, XG System On, XG master volume
+  / transpose, XG part bank / program / mode / note shift / level / pan / sends,
+  and the XG MSB-127 drum rule.
+
+## Level curves (E8)
+By default the engine uses the SF2 / FluidSynth perceptual level curves (this
+changed the default audio — the CI baselines were re-recorded for E8):
+
+- **Velocity attenuation** = `min(96, -40*log10(vel))` dB (was the linear
+  `20*log10(1/vel)`). Velocity 127→half is a 12.04 dB step, matching FluidSynth
+  instead of the old 6.02 dB.
+- **CC7 and CC11** each contribute `min(96, -40*log10(cc/127))` dB and the two
+  terms **add** (was the cubed `20*log10((CC7*CC11))^3)`). CC7 half is a
+  12.04 dB step instead of 18.06 dB.
+- **Initial attenuation** generator is scaled by **0.4** (EMU) so a preset's
+  `InitialAttenuation` does not dominate the mix.
+
+All three apply at note-on to the voice's `noteGainDB` (the channel CC7/CC11
+gain is folded in there by the channel setup); changing CC7/CC11 re-levels the
+channel and every sounding voice on that channel.
+
+`tsf_set_compat(f, TSF_COMPAT_CLASSIC_CURVES)` restores the pre-E8 curves
+(linear velocity, cubed CC7*CC11, unscaled initial attenuation) for existing
+mixes that were calibrated against them. `tsf_set_compat(f, 0)` restores the
+SF2 / FluidSynth defaults. The low-level `tsf_channel_set_volume` still sets the
+channel gain directly from a linear 0..1 value (20*log10) — it is the primitive
+the CC7/CC11 path now composes over.
+
+CC7/CC11 are 14-bit: the engine stores `vol = CC7<<7` (low bits stay 0) and
+`expr = (CC11<<7)|127` (low bits start at 127), so CC=127 is full scale and the
+other values are ~cc/127. `tests/levels.c` (16 checks) pins each curve at the
+clean half-scale anchor (12.04 / 18.06 / 6.02 dB), the CC7+CC11 additivity, the
+0.4 attenuation scale, the compat round-trip, and the GS part-level → CC7 routing.
 
 ## Chorus and reverb
 - `ChorusEffectsSend` (generator 15) and `ReverbEffectsSend` (generator 16) are

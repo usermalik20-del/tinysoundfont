@@ -80,7 +80,9 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ✅ Sostenuto pedal (CC66)  
 ✅ **Lazy sample loading** (metadata-only; sample bytes read on demand from caller-owned memory or an owned mmap — bit-identical to eager)  
 ✅ Pitch bend, mod wheel, channel pressure  
+✅ SF2/FluidSynth level curves (velocity, CC7/CC11, initial attenuation)  
 ✅ Bank/program changes, MIDI CC 0–127  
+✅ SysEx: Universal (GM/GM2, master vol/tune), GS DT1, XG (`tsf_sysex`)  
 ✅ Catmull-Rom interpolation (sounds better than linear)  
 ✅ Mono / stereo / unweaved stereo output  
 ✅ Single header, C99, no dependencies  
@@ -91,7 +93,8 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ## Not Supported (Yet)
 
 - MIDI Tuning Standard (microtonal)
-- Full XG/GS SysEx beyond reverb/chorus macros
+- GS Tone Modify 1–8 (`40 1x 30–37`) and the GS/XG reverb/chorus **type**
+  macros (`40 01 xx`, XG `02 01 …`) — acknowledged, not implemented (E10/E12)
 - Per-voice effect sends (effects are global mix)
 - Lazy sample loading — **implemented** (metadata-only load; the smpl chunk is never decoded — the engine taps sample bytes directly from the caller-owned source, so lazy output is bit-identical to eager; `tsf_prefetch_preset` warms the pages a preset will read)
 
@@ -115,14 +118,73 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: `4dfd6c5` — Mapped-Memory Lazy Sample Loading (real)**  
+**Latest: E8 — Levels like SF2 and FluidSynth**  
+The default level curves now follow the SF2 spec / FluidSynth: velocity
+attenuation is `min(96, -40*log10(vel))` (was the linear `20*log10(1/vel)`);
+CC7 and CC11 each contribute `min(96, -40*log10(cc/127))` dB and the two terms
+**add** (was the cubed `20*log10((CC7*CC11))^3)`); and the preset
+`InitialAttenuation` generator is scaled by **0.4** (EMU). This changes the
+default audio, so the CI baselines were re-recorded.
+`tsf_set_compat(f, TSF_COMPAT_CLASSIC_CURVES)` restores the pre-E8 curves for
+mixes already calibrated against them (`tsf_set_compat(f, 0)` restores the
+SF2/FluidSynth defaults). `tsf_channel_set_volume` still sets the channel gain
+directly from a linear 0..1 value. `tests/levels.c` (16 checks) pins each curve
+at the half-scale anchor (12.04 / 18.06 / 6.02 dB), the CC7+CC11 additivity, the
+0.4 attenuation scale, the compat round-trip and the GS part-level → CC7 routing.
+
+**Previous: E6 — One SysEx entry point: Universal, GS DT1 and XG**  
+`tsf_sysex(f, data, len)` decodes the Universal (GM/GM2 System On/Off, master
+volume / fine + coarse tuning), Roland GS DT1 (GS Reset / Mode Off, SC-88,
+master volume / key-shift / pan, and the part bank / program / rhythm-part /
+key-shift / level / pan / sends with multi-byte writes and checksum validation)
+and Yamaha XG (System On/Off, master volume / transpose, part bank MSB+LSB /
+program / mode / note-shift / volume / pan / sends) messages. GS and XG
+parameters are gated to their mode (FluidSynth parity); the part-nibble map is
+correct (nibble `0xA` → channel 11, the rhythm-part address now acts); XG MSB
+127/126 maps to the drum kit. System messages (GM/GM2 On, GS Reset, SC-88, XG
+On) reset the channels and clear the file layers; the app transpose/tune/gain
+layers survive. A render master bus applies `fileMasterVolume` +
+`fileMasterPan`. `tsf_sysex_gs` remains as a wrapper. The old NRPN 127/118 key
+shift is removed (superseded). `tests/sysex.c` (163 checks) pins framing,
+checksum, mode gating, every listed parameter and the prove-it-first
+part-nibble + rhythm-part behaviour. E6 does not change the default render;
+baselines unchanged (`a585591487d036af` O2 / `5f0a0a29a791fb1c` O0).
+
+**Previous: E4 — App-owned transpose / tune / gain layers**  
+`tsf_set_master_transpose(f, -24..+24)` (whole semitones, new notes only),
+`tsf_set_master_tune(f, cents)` (fine cents, re-pitches held voices) and
+`tsf_channel_set_user_gain` (per-channel master-gain multiplier) are **app**
+layers that survive CC121, RPN 2 and every system reset. The **file** transpose
+layers — `tsf_set_file_master_transpose` (GS 40 00 05 / XG 00 00 06 / universal
+coarse) and `tsf_channel_set_file_part_transpose` (GS 40 1x 16 / XG 08 nn 08) —
+are set by the E6 sysex parser and cleared by system resets (they survive
+CC121). Total transpose = app master + file master + file part, baked per-voice
+at note-on on **non-drum** channels: pitch and region selection use the
+transposed key, while note-off, key pressure, portamento and sostenuto keep
+matching on the received key, so a transpose change can never strand a held
+note; a note whose transposed key lands outside 0..127 is dropped, not clamped.
+`tests/transpose.c` (27 checks) pins survival, ±24 clamping, +200/−200 cent
+movement, drum exclusion, drop-not-clamp, no stuck notes and live re-pitching.
+E4 does not change the default render; baselines unchanged
+(`a585591487d036af` O2 / `5f0a0a29a791fb1c` O0).
+
+**Previous: E5 — Bank select, drum channels and program change (mode-aware)**  
+Bank selection was mode-agnostic (`bank = (CC0<<7)|CC32`, so GS `CC0=8` gave bank 1024 → bank 0). Now `tsf_channel_program_change(f, ch, program)` resolves the preset from a selectable bank mode (`tsf_set_bank_mode`: GS [default], GM, GM2, XG, MMA; `tsf_lock_bank_mode` pins it), the channel's CC0/CC32 and its drum flag, applying the per-mode rules and fallbacks (melodic exact→bank 0→keep current; drum exact kit→(128,kit)→(128,0)). `tsf_resolve_preset(f, msb, lsb, program, is_drum)` is the pure (const) version for preloading a song's instruments (KANTA C6). `tsf_channel_set_presetnumber` is unchanged. New multi-bank fixture `examples/multibank.sf2` (`tools/make-multibank-fixture.py`) + `tests/bank.c` pin the mode table, fallbacks and the prove-it-first (GS CC0=8 → bank 8). E5 does not change the default render, so baselines are unchanged (`a585591487d036af` O2). KANTA-side wiring (CC0/CC32/PC through the JNI, prefetch via `tsf_resolve_preset`) is the follow-on app package.
+
+**Previous: E3 — Resets that follow MIDI (GM power-on + CC121)**  
+`tsf_reset_channels(f)` resets every channel in place (no free, no alloc) to GM power-on defaults (program 0, bank 0, CC7 = 100, CC10 = 64, CC11 = 127, CC91 = 0, CC93 = 0, range 2, tuning 0, key shift 0, drum flag only on channel 10); GM System On / GS Reset / XG System On will call it (E6). CC121 (ALL_PARAMS_CHANGE) now follows the KANTA reset contract: it resets pitch bend, channel + poly pressure, CC1, CC11 → 127, CC64–69 (releasing pedal-held notes) and RPN/NRPN, and **keeps** program, bank, CC7, CC10, CC91–95, CC70–79, pitch-bend range, fine/coarse tuning and key shift — the old handler wiped volume, pan, bank, tuning, range and key shift. `tsf_channel_init` now starts channels at the same GM power-on state (most visibly CC7 = 100 instead of full scale), which changes the default level of channels with no explicit CC7; baselines re-recorded (`a585591487d036af` O2 / `5f0a0a29a791fb1c` O0, deterministic). `tsf_channel_set_drum` / `tsf_channel_is_drum` expose the new drum flag (E5 consumes it). `tests/resets.c` pins it, including fresh-channel == reset-channel.
+
+**Previous: `90a531e` + `3046564` — SF2-Spec LFO and Voice Memory Safety**  
+Both LFOs are now the SF2.04 8.1.3 triangles: the raw FreqModLFO/FreqVibLFO value is the absolute frequency in cents (0 = the 8.176 Hz spec default) and the non-spec random/sine low-bit selector is gone (`tests/lfo.c` pins shape, frequency and determinism). Fresh voice slots are zeroed at both allocation sites and channel ownership is assigned before the modulator pass — previously channel-note audio depended on heap garbage in the slot, which the old committed aarch64 baselines had frozen in place. The aarch64 baselines are re-recorded (`5afbf34b0051aa20` O2 / `b285dba62081532c` O0, deterministic across build directories); the CI-platform baselines (x86_64 gcc/clang/stbvorbis/m32, aarch64) need one `record_baseline` workflow pass to re-record after this change.
+
+**Previous: `4dfd6c5` — Mapped-Memory Lazy Sample Loading (real)**  
 Metadata-only load: the smpl chunk is never decoded, `fontSamples16` points at caller-owned bytes, and lazy output is bit-identical to eager. `tsf_load_filename_lazy` owns its mmap, `tsf_load_memory_lazy` reads from your buffer, `tsf_load_lazy_mapped` takes any source, `tsf_prefetch_preset` warms the pages a preset will read under the advisory `tsf_set_lazy_cache_limit` budget. Residency is managed by the OS — no decode cache, no re-encode. A parity test lane (eager vs lazy-memory vs lazy-file, identical audio) guards it.
 
 **Previous: `cc61b59` — Phase 3 Lazy Sample Loading (superseded)**  
 The first lazy attempt never read the file (empty-buffer copy, zero-fill fallback, silent playback) and was replaced by the mapped-memory design above.
 
 **Previous: `b7692fe` — FluidSynth Parity**  
-Chorus, reverb, LFO waveforms, poly pressure, portamento, sostenuto, GS key shift, GS SysEx. All hardening tests pass.
+Chorus, reverb, LFO waveforms, poly pressure, portamento, sostenuto, GS key shift, bank-select/drum program change, GS SysEx. All hardening tests pass.
 
 **Previous: `08de335` — PCM16 Storage**  
 Halved sample memory, bounded reads, controller reset, SF3 fixture.

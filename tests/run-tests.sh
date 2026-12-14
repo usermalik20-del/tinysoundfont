@@ -122,6 +122,31 @@ echo "[extra] controller reset, sustain and preset/instrument modulators"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_controllers controllers.c -lm
 /tmp/tsf_controllers $SF2
 if san_ready /tmp/tsf_controllers_san controllers.c; then /tmp/tsf_controllers_san $SF2; fi
+echo "[extra] LFO shape and frequency: SF2 triangles, default 8.176 Hz"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lfo lfo.c -lm
+/tmp/tsf_lfo $SF2
+if san_ready /tmp/tsf_lfo_san lfo.c; then /tmp/tsf_lfo_san $SF2; fi
+echo "[extra] resets: GM power-on and CC121 that follow MIDI (E3)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_resets resets.c -lm
+/tmp/tsf_resets $SF2
+if san_ready /tmp/tsf_resets_san resets.c; then /tmp/tsf_resets_san $SF2; fi
+
+echo "[extra] bank select, drum channels and program change (E5)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_bank bank.c -lm
+/tmp/tsf_bank ../examples/multibank.sf2 $SF2
+if san_ready /tmp/tsf_bank_san bank.c; then /tmp/tsf_bank_san ../examples/multibank.sf2 $SF2; fi
+echo "[extra] transpose, tune and user gain layers (E4)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_transpose transpose.c -lm
+/tmp/tsf_transpose $SF2
+if san_ready /tmp/tsf_transpose_san transpose.c; then /tmp/tsf_transpose_san $SF2; fi
+echo "[extra] SysEx: Universal / GS DT1 / XG (E6)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_sysex sysex.c -lm
+/tmp/tsf_sysex ../examples/multibank.sf2
+if san_ready /tmp/tsf_sysex_san sysex.c; then /tmp/tsf_sysex_san ../examples/multibank.sf2; fi
+echo "[extra] level curves: SF2/FluidSynth velocity, CC7/CC11, initial attenuation (E8)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_levels levels.c -lm
+/tmp/tsf_levels $SF2
+if san_ready /tmp/tsf_levels_san levels.c; then /tmp/tsf_levels_san $SF2; fi
 echo "[extra] lazy sample loading: bit-exact eager parity (memory + file mapping)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lazy lazy.c -lm
 /tmp/tsf_lazy $SF2
