@@ -122,5 +122,8 @@ int main(int argc, char** argv)
 	tsf_close(eager);
 	tsf_close(lazyMem);
 	tsf_close(lazyFile);
+	/* buf outlives all three instances (lazyMem maps into it); free it only
+	 * after the closes, or the leak lane fails on the fixture buffer. */
+	free(buf);
 	return 0;
 }
