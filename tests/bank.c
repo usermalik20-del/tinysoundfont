@@ -8,7 +8,8 @@
  *    preset, so it fell back to bank 0).
  *  - The bank-mode table (GS melodic = MSB only) via the pure tsf_resolve_preset.
  *  - Melodic fallback: exact (bank, program) -> (0, program) -> keep current.
- *  - Drum-channel resolution returns -1 when the font has no bank-128 kit.
+ *  - Drum fallback: (128+MSB, kit) -> (128, kit) -> (128, 0); -1 (keep
+ *    current) when the font has no bank-128 kit (checked on florestan).
  *  - tsf_channel_program_change applies the mode + CC0/CC32 + drum flag and
  *    keeps the current preset when nothing resolves.
  *  - tsf_set_bank_mode / tsf_lock_bank_mode, and mode clamping.
@@ -100,15 +101,40 @@ int main(int argc, char** argv)
 	tsf_resolve_preset(f, 8, 0, 24, 1);
 	CHECK(f->channels->channels[0].presetIndex == before, "tsf_resolve_preset has no channel side effects");
 
-	/* Drum resolution: this font has no bank-128 kit, so a drum resolve
-	 * returns -1 (the caller then keeps the current preset). */
-	CHECK(tsf_resolve_preset(f, 8, 0, 5, 1) == -1, "drum resolve returns -1 when the font has no bank-128 kit");
-	/* A drum-channel program change with no kit keeps the current preset. */
+	/* Drum fallback chain with the kit: GS CC0=8 tries (136, 5), then
+	 * (128, 5), then the (128, 0) kit, which the fixture provides. */
+	int ik = tsf_get_presetindex(f, 128, 0);
+	CHECK(ik >= 0, "fixture has a bank 128 / program 0 drum kit");
+	CHECK(tsf_resolve_preset(f, 8, 0, 5, 1) == ik,
+	      "GS drum kit 5 falls back to the (128, 0) kit");
 	tsf_channel_set_presetindex(f, 2, i0);
 	tsf_channel_set_drum(f, 2, 1);
-	CHECK(tsf_channel_program_change(f, 2, 5) == 0, "drum program change with no kit returns 0");
-	CHECK(f->channels->channels[2].presetIndex == (unsigned short)i0,
-	      "drum program change with no kit keeps the current preset");
+	CHECK(tsf_channel_program_change(f, 2, 5) == 1, "drum program change selects the kit");
+	CHECK(f->channels->channels[2].presetIndex == (unsigned short)ik,
+	      "drum program change lands on the (128, 0) kit");
+
+	/* No-kit path: a font without any bank-128 preset must keep the
+	 * current preset on a drum program change. */
+	const char* nokit = (argc > 2 ? argv[2] : "../examples/florestan-subset.sf2");
+	tsf* g = tsf_load_filename(nokit);
+	if (!g)
+	{
+		printf("could not load the kit-less fixture\n");
+		g_fail++;
+	}
+	else
+	{
+		int g0 = tsf_get_presetindex(g, 0, 24);
+		CHECK(tsf_resolve_preset(g, 8, 0, 5, 1) == -1,
+		      "drum resolve returns -1 when the font has no bank-128 kit");
+		tsf_channel_set_presetindex(g, 2, g0);
+		tsf_channel_set_drum(g, 2, 1);
+		CHECK(tsf_channel_program_change(g, 2, 5) == 0,
+		      "drum program change with no kit returns 0");
+		CHECK(g->channels->channels[2].presetIndex == (unsigned short)g0,
+		      "drum program change with no kit keeps the current preset");
+		tsf_close(g);
+	}
 
 	tsf_close(f);
 	printf(g_fail ? "BANK TESTS FAILED (%d)\n" : "BANK TESTS PASSED\n", g_fail);

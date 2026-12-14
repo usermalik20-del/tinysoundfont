@@ -41,7 +41,7 @@ static void cc121_keeps_setup(tsf* f)
 	tsf_channel_midi_control(f, 0, 91, 90);     /* CC91 = 90 (kept) */
 	tsf_channel_set_tuning(f, 0, 3.0f);         /* fine tune +3 (kept) */
 	tsf_channel_set_pitchrange(f, 0, 4.0f);     /* range 4 (kept) */
-	tsf_channel_set_keyshift(f, 0, 12);         /* key shift 12 (kept) */
+	tsf_channel_set_file_part_transpose(f, 0, 12); /* file part transpose +12 (kept) */
 	tsf_channel_set_pitchwheel(f, 0, 12000);    /* pitch bend off-centre (reset) */
 	tsf_channel_midi_control(f, 0, 1, 90);      /* CC1 = 90 (reset) */
 	tsf_channel_set_sustain(f, 0, 1);           /* pedal on (reset) */
@@ -54,7 +54,7 @@ static void cc121_keeps_setup(tsf* f)
 		"CC121 keeps CC7 (volume unchanged)");
 	CHECK(tsf_channel_get_tuning(f, 0) == 3.0f, "CC121 keeps fine tuning");
 	CHECK(tsf_channel_get_pitchrange(f, 0) == 4.0f, "CC121 keeps pitch-bend range");
-	CHECK(tsf_channel_get_keyshift(f, 0) == 12, "CC121 keeps key shift");
+	CHECK(f->channels->channels[0].filePartTranspose == 12, "CC121 keeps the file part transpose");
 	CHECK(tsf_channel_get_preset_number(f, 0) == 40, "CC121 keeps program");
 	CHECK(tsf_channel_get_preset_bank(f, 0) == 3, "CC121 keeps bank");
 	CHECK(tsf_channel_get_reverb(f, 0) > 0.7f, "CC121 keeps CC91 reverb send");
@@ -94,7 +94,7 @@ static void reset_channels_power_on(tsf* f)
 	tsf_channel_set_bank(f, 0, 9);
 	tsf_channel_set_volume(f, 0, 0.2f);
 	tsf_channel_set_tuning(f, 0, 5.0f);
-	tsf_channel_set_keyshift(f, 0, 30);
+	tsf_channel_set_file_part_transpose(f, 0, 30);
 	tsf_channel_set_reverb(f, 0, 0.9f);
 	tsf_channel_set_chorus(f, 0, 0.9f);
 	tsf_channel_set_pitchrange(f, 0, 3.0f);
@@ -122,7 +122,7 @@ static void reset_channels_power_on(tsf* f)
 	CHECK(tsf_channel_get_chorus(f, 0) == 0.0f, "reset_channels: CC93 -> 0");
 	CHECK(tsf_channel_get_pitchrange(f, 0) == 2.0f, "reset_channels: range -> 2");
 	CHECK(tsf_channel_get_tuning(f, 0) == 0.0f, "reset_channels: tuning -> 0");
-	CHECK(tsf_channel_get_keyshift(f, 0) == 0, "reset_channels: key shift -> 0");
+	CHECK(c0->filePartTranspose == 0, "reset_channels: file part transpose -> 0");
 	CHECK(c0->drumFlag == 0, "reset_channels: drum flag cleared on ch 0");
 	CHECK(c9->drumFlag == 1, "reset_channels: drum flag set on ch 10 only");
 	CHECK(tsf_channel_is_drum(f, 9) == 1, "is_drum(9) is 1 after reset");
