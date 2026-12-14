@@ -115,7 +115,10 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E3 — Resets that follow MIDI (GM power-on + CC121)**  
+**Latest: E5 — Bank select, drum channels and program change (mode-aware)**  
+Bank selection was mode-agnostic (`bank = (CC0<<7)|CC32`, so GS `CC0=8` gave bank 1024 → bank 0). Now `tsf_channel_program_change(f, ch, program)` resolves the preset from a selectable bank mode (`tsf_set_bank_mode`: GS [default], GM, GM2, XG, MMA; `tsf_lock_bank_mode` pins it), the channel's CC0/CC32 and its drum flag, applying the per-mode rules and fallbacks (melodic exact→bank 0→keep current; drum exact kit→(128,kit)→(128,0)). `tsf_resolve_preset(f, msb, lsb, program, is_drum)` is the pure (const) version for preloading a song's instruments (KANTA C6). `tsf_channel_set_presetnumber` is unchanged. New multi-bank fixture `examples/multibank.sf2` (`tools/make-multibank-fixture.py`) + `tests/bank.c` pin the mode table, fallbacks and the prove-it-first (GS CC0=8 → bank 8). E5 does not change the default render, so baselines are unchanged (`a585591487d036af` O2). KANTA-side wiring (CC0/CC32/PC through the JNI, prefetch via `tsf_resolve_preset`) is the follow-on app package.
+
+**Previous: E3 — Resets that follow MIDI (GM power-on + CC121)**  
 `tsf_reset_channels(f)` resets every channel in place (no free, no alloc) to GM power-on defaults (program 0, bank 0, CC7 = 100, CC10 = 64, CC11 = 127, CC91 = 0, CC93 = 0, range 2, tuning 0, key shift 0, drum flag only on channel 10); GM System On / GS Reset / XG System On will call it (E6). CC121 (ALL_PARAMS_CHANGE) now follows the KANTA reset contract: it resets pitch bend, channel + poly pressure, CC1, CC11 → 127, CC64–69 (releasing pedal-held notes) and RPN/NRPN, and **keeps** program, bank, CC7, CC10, CC91–95, CC70–79, pitch-bend range, fine/coarse tuning and key shift — the old handler wiped volume, pan, bank, tuning, range and key shift. `tsf_channel_init` now starts channels at the same GM power-on state (most visibly CC7 = 100 instead of full scale), which changes the default level of channels with no explicit CC7; baselines re-recorded (`a585591487d036af` O2 / `5f0a0a29a791fb1c` O0, deterministic). `tsf_channel_set_drum` / `tsf_channel_is_drum` expose the new drum flag (E5 consumes it). `tests/resets.c` pins it, including fresh-channel == reset-channel.
 
 **Previous: `90a531e` + `3046564` — SF2-Spec LFO and Voice Memory Safety**  
@@ -128,7 +131,7 @@ Metadata-only load: the smpl chunk is never decoded, `fontSamples16` points at c
 The first lazy attempt never read the file (empty-buffer copy, zero-fill fallback, silent playback) and was replaced by the mapped-memory design above.
 
 **Previous: `b7692fe` — FluidSynth Parity**  
-Chorus, reverb, LFO waveforms, poly pressure, portamento, sostenuto, GS key shift, GS SysEx. All hardening tests pass.
+Chorus, reverb, LFO waveforms, poly pressure, portamento, sostenuto, GS key shift, bank-select/drum program change, GS SysEx. All hardening tests pass.
 
 **Previous: `08de335` — PCM16 Storage**  
 Halved sample memory, bounded reads, controller reset, SF3 fixture.

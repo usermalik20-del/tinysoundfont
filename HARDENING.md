@@ -177,6 +177,35 @@ modulated. `tsf_voice_lowpass_ramp()` runs once per rendered sample.
   channel" and the CC121 prove-it-first (CC7 = 64 and tuning +3 survive
   CC121).
 
+## Bank select, drum channels and program change (E5)
+- Bank selection was mode-agnostic: CC0/CC32 set `bank = (CC0 << 7) | CC32`, so
+  a GS `CC0=8/CC32=0` produced bank 1024 (no preset) and fell back to bank 0.
+  The new mode-aware resolution uses the channel's `bankMSB`/`bankLSB` (tracked
+  by CC0/CC32), its drum flag and a selectable bank mode:
+  - `tsf_set_bank_mode(f, mode)` / `tsf_lock_bank_mode(f, lock)` — `mode` is
+    `TSF_BANK_GS` (default, matching FluidSynth "gs"), `TSF_BANK_GM`,
+    `TSF_BANK_GM2`, `TSF_BANK_XG`, `TSF_BANK_MMA`. When locked, mode changes
+    (including the sysex auto-select in E6) are ignored.
+  - Melodic bank per mode: GS = CC0 (MSB only, LSB ignored); GM = always 0;
+    GM2 = CC32 (CC0 120 makes the channel a drum channel); XG = CC32 (CC0 64 =
+    SFX voice bank 64, CC0 127 = drum); MMA = CC0*128+CC32.
+  - Drum bank per mode: GS = 128 + CC0 (else 128); GM = 128; GM2 = 128;
+    MMA = 128 + CC0*128 + CC32.
+  - `tsf_channel_program_change(f, ch, program)` resolves the preset via the
+    rules above and, when nothing matches, keeps the current preset (returns
+    0). `tsf_channel_set_presetnumber` is unchanged.
+  - `tsf_resolve_preset(f, bank_msb, bank_lsb, program, is_drum)` is a pure
+    (const) version of the same rules + fallbacks (melodic: exact bank →
+    bank 0 → -1; drum: exact kit → (128, kit) → (128, 0)); it has no channel
+    side effects, so KANTA uses it to preload a song's instruments before
+    playback (brief C6).
+- The multi-bank test fixture `examples/multibank.sf2` is generated from
+  `florestan-subset.sf2` by `tools/make-multibank-fixture.py` (re-targets one
+  preset to bank 8 / program 24, reusing the original instrument/sample
+  chain). `tests/bank.c` pins the mode table, the melodic/drum fallbacks, the
+  program-change keep-current behaviour, the mode lock/clamp, and the
+  prove-it-first (GS CC0=8 → bank 8).
+
 ## Chorus and reverb
 - `ChorusEffectsSend` (generator 15) and `ReverbEffectsSend` (generator 16) are
   parsed, and `tsf_channel_set_reverb/set_chorus` plus CC91 / CC93 set per
