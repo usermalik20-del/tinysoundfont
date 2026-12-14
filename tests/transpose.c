@@ -25,13 +25,20 @@ static void CHECK(int cond, const char* msg)
 	else printf("ok: %s\n", msg);
 }
 
+/* 256 frames. The default output mode is stereo interleaved, so one render
+ * block is 256 frames x 2 channels = 512 floats; the buffer must be sized for
+ * that layout (CI's ASan catches a too-small buffer even where valgrind does
+ * not, because the overflow spills into the adjacent global's block). */
+#define FRAMES 256
+#define BUF (FRAMES * 2)
+
 /* Stop everything and render until no voice remains (releases finish). */
 static void clear(tsf* f)
 {
-	static float buf[256];
+	static float buf[BUF];
 	tsf_note_off_all(f);
 	for (int i = 0; i < 400 && tsf_active_voice_count(f) > 0; i++)
-		tsf_render_float(f, buf, 256, 0);
+		tsf_render_float(f, buf, FRAMES, 0);
 }
 
 /* Pitch (cents) of a fresh note on a channel, after setting master transpose. */
@@ -157,14 +164,14 @@ static void master_tune_repitches(tsf* f)
 
 static float note_peak(tsf* f, int ch, int key)
 {
-	static float buf[256];
+	static float buf[BUF];
 	clear(f);
 	tsf_channel_note_on(f, ch, key, 0.8f);
 	float peak = 0.0f;
 	for (int i = 0; i < 64; i++)
 	{
-		tsf_render_float(f, buf, 256, 0);
-		for (int j = 0; j < 256; j++) { float a = fabsf(buf[j]); if (a > peak) peak = a; }
+		tsf_render_float(f, buf, FRAMES, 0);
+		for (int j = 0; j < BUF; j++) { float a = fabsf(buf[j]); if (a > peak) peak = a; }
 	}
 	clear(f);
 	return peak;
