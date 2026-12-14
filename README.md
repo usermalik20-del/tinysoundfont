@@ -115,7 +115,10 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: `4dfd6c5` — Mapped-Memory Lazy Sample Loading (real)**  
+**Latest: `90a531e` + `3046564` — SF2-Spec LFO and Voice Memory Safety**  
+Both LFOs are now the SF2.04 8.1.3 triangles: the raw FreqModLFO/FreqVibLFO value is the absolute frequency in cents (0 = the 8.176 Hz spec default) and the non-spec random/sine low-bit selector is gone (`tests/lfo.c` pins shape, frequency and determinism). Fresh voice slots are zeroed at both allocation sites and channel ownership is assigned before the modulator pass — previously channel-note audio depended on heap garbage in the slot, which the old committed aarch64 baselines had frozen in place. The aarch64 baselines are re-recorded (`5afbf34b0051aa20` O2 / `b285dba62081532c` O0, deterministic across build directories); the CI-platform baselines (x86_64 gcc/clang/stbvorbis/m32, aarch64) need one `record_baseline` workflow pass to re-record after this change.
+
+**Previous: `4dfd6c5` — Mapped-Memory Lazy Sample Loading (real)**  
 Metadata-only load: the smpl chunk is never decoded, `fontSamples16` points at caller-owned bytes, and lazy output is bit-identical to eager. `tsf_load_filename_lazy` owns its mmap, `tsf_load_memory_lazy` reads from your buffer, `tsf_load_lazy_mapped` takes any source, `tsf_prefetch_preset` warms the pages a preset will read under the advisory `tsf_set_lazy_cache_limit` budget. Residency is managed by the OS — no decode cache, no re-encode. A parity test lane (eager vs lazy-memory vs lazy-file, identical audio) guards it.
 
 **Previous: `cc61b59` — Phase 3 Lazy Sample Loading (superseded)**  
