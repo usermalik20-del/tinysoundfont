@@ -25,7 +25,15 @@ static unsigned long long render(tsf* f, int preset, int cc1, int pressure, int*
 	int blk, i, np = tsf_get_presetcount(f);
 	unsigned long long h;
 	tsf_reset(f);
-	for (i = 0; i < np; i++) tsf_note_on(f, i, 48 + (i % 8) * 6, 0.8f);
+	/* Notes are played through the channel API: channel-state modulator
+	 * sources (mod wheel, channel pressure) apply to notes owned by a
+	 * channel. A direct tsf_note_on belongs to no channel and would not
+	 * receive this state. */
+	for (i = 0; i < np; i++)
+	{
+		tsf_channel_set_presetindex(f, 0, i);
+		tsf_channel_note_on(f, 0, 48 + (i % 8) * 6, 0.8f);
+	}
 	if (cc1 >= 0) tsf_channel_midi_control(f, 0, 1, cc1);
 	if (pressure >= 0) tsf_channel_set_pressure(f, 0, pressure);
 	memset(buf, 0, sizeof(buf));

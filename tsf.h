@@ -2533,7 +2533,12 @@ TSFDEF int tsf_set_max_voices(tsf* f, int max_voices)
 	f->voices = newVoices;
 	f->voiceNum = f->maxVoiceNum = newVoiceNum;
 	for (; i < max_voices; i++)
+	{
+		/* Zero the fresh slots: realloc leaves them as heap garbage and a note
+		 * placed here reads every field before setup writes it. */
+		TSF_MEMSET(&f->voices[i], 0, sizeof(f->voices[i]));
 		f->voices[i].playingPreset = -1;
+	}
 	return 1;
 }
 
@@ -2618,6 +2623,11 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 				f->voices = newVoices;
 				f->voiceNum += 4;
 				voice = &f->voices[f->voiceNum - 4];
+				/* Zero the fresh slots: realloc leaves them as heap garbage, and a
+				 * partially initialised voice reads (playingChannel, pitch doubles)
+				 * would otherwise see uninitialised memory before the setup below
+				 * writes every field. */
+				TSF_MEMSET(voice, 0, 4 * sizeof(struct tsf_voice));
 				voice[1].playingPreset = voice[2].playingPreset = voice[3].playingPreset = -1;
 			}
 		}
@@ -2625,6 +2635,12 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		voice->region = region;
 		voice->playingPreset = preset_index;
 		voice->playingKey = key;
+		/* Channel ownership: a note played through the channel API belongs to the
+		 * channel the caller just selected (activeChannel); a direct note belongs
+		 * to no channel (-1). Set this before apply_modulators below, which reads
+		 * playingChannel to resolve channel-state modulator sources. setupVoice
+		 * re-asserts the same value on the channel path. */
+		voice->playingChannel = f->channels ? f->channels->activeChannel : -1;
 		voice->playIndex = voicePlayIndex;
 		voice->heldSustain = 0;
 		voice->heldSostenuto = 0;
