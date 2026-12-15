@@ -165,6 +165,10 @@ echo "[extra] effect buses: per-voice sends, Freeverb, pre-delay, GS/XG macros (
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_effects2 effects2.c -lm
 /tmp/tsf_effects2 $SF2
 if san_ready /tmp/tsf_effects2_san effects2.c; then /tmp/tsf_effects2_san $SF2; fi
+echo "[extra] output limiter: stereo-linked peak limiter, off by default (E13)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_limiter limiter.c -lm
+/tmp/tsf_limiter $SF2
+if san_ready /tmp/tsf_limiter_san limiter.c; then /tmp/tsf_limiter_san $SF2; fi
 echo "[extra] lazy sample loading: bit-exact eager parity (memory + file mapping)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lazy lazy.c -lm
 /tmp/tsf_lazy $SF2
