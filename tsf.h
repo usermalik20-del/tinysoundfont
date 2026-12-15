@@ -395,9 +395,51 @@ TSFDEF int tsf_channel_set_user_gain(tsf* f, int channel, float gain);
  * level. */
 enum
 {
-	TSF_COMPAT_CLASSIC_CURVES = 1
+	TSF_COMPAT_CLASSIC_CURVES = 1,
+	/* E9: keep the pre-E9 voice handling. A note-on for a key that is already
+	 * sounding then stacks a new voice instead of releasing the old one, and
+	 * the overflow steal order is the old "furthest into release, else
+	 * oldest" rule instead of the weighted score below. */
+	TSF_COMPAT_CLASSIC_VOICE_HANDLING = 2
 };
 TSFDEF int tsf_set_compat(tsf* f, int flags);
+
+/* E9: same-note retrigger and weighted voice stealing. */
+/* Overflow weights. The score of a sounding voice is the sum of
+ *   percussion  if its channel is a drum channel (E5 drum flag)
+ *   released    if it has already received a note-off (in its release phase)
+ *   sustained   if it is held by the sustain (CC64) or sostenuto (CC66) pedal
+ *   important   if its channel was marked with tsf_channel_set_important
+ *   volume * amplitude, where amplitude is the voice's own output level
+ *               (initial attenuation, velocity and envelope) normalised to 0..1
+ *   age / (1 + secondsActive), where secondsActive is the time since the note
+ *               started, so a just-started voice gets the full age weight and
+ *               older voices approach zero
+ * The voice with the LOWEST score is stolen when every voice is busy and a
+ * maximum voice count was set with tsf_set_max_voices. The defaults are the
+ * values FluidSynth documents for its synth.overflow.* settings: percussion
+ * +4000, released -2000, sustained -1000, age 1000, volume 500, important
+ * +5000. tsf_set_overflow_weights(f, TSF_NULL) restores those defaults. */
+typedef struct tsf_overflow_weights
+{
+	float percussion; /* +4000 */
+	float released;   /* -2000 */
+	float sustained;  /* -1000 */
+	float age;        /*  1000 */
+	float volume;     /*   500 */
+	float important;  /* +5000 */
+} tsf_overflow_weights;
+TSFDEF void tsf_set_overflow_weights(tsf* f, const tsf_overflow_weights* weights);
+TSFDEF void tsf_get_overflow_weights(tsf* f, tsf_overflow_weights* weights);
+/* Mark a channel as "important": its voices get the overflow.important score
+ * (default +5000) so a melody there survives an overflow on the other
+ * channels. The flag is app-owned: it survives CC121 and the GM / GS / XG
+ * system resets, like the E4 transpose and gain layers. */
+TSFDEF int tsf_channel_set_important(tsf* f, int channel, int on);
+TSFDEF int tsf_channel_is_important(tsf* f, int channel);
+/* Number of voices currently in use (tsf_active_voice_count is the same
+ * value; this is the E9 name). */
+TSFDEF int tsf_get_voice_count(tsf* f);
 TSFDEF int tsf_channel_set_pan(tsf* f, int channel, float pan);
 TSFDEF int tsf_channel_set_volume(tsf* f, int channel, float volume);
 TSFDEF int tsf_channel_set_pitchwheel(tsf* f, int channel, int pitch_wheel);
@@ -649,6 +691,12 @@ struct tsf
 	/* Lazy loading */
 	unsigned int lazyFlags;              /* TSF_LOAD_LAZY_SAMPLES | TSF_LOAD_PREFETCH_NEXT */
 	struct tsf_lazy_context* lazy;       /* NULL if not lazy mode */
+
+	/* E9: overflow (voice stealing) weights, seeded with the documented
+	 * FluidSynth synth.overflow.* defaults by tsf_load, and the render sample
+	 * clock that gives a voice its age (frames rendered since it started). */
+	tsf_overflow_weights overflowWeights;
+	unsigned int sampleClock;
 };
 
 #ifndef TSF_NO_STDIO
@@ -809,6 +857,9 @@ struct tsf_voice
 	/* Bit flags: 1 = dynamic filter modulation, 2 = dynamic pitch modulation,
 	 * 4 = dynamic gain modulation, 8 = has any dynamic modulator at all. */
 	unsigned char hasDynamicMod;
+	/* E9: value of tsf::sampleClock when this note started. The overflow score
+	 * uses the elapsed frames as the voice's age. */
+	unsigned int startSample;
 };
 
 /* Optional post-processing stage: a multi-voice chorus and a small Schroeder
@@ -845,6 +896,17 @@ struct tsf_effects
 };
 static void tsf_effects_free(struct tsf_effects* e);
 
+/* E9: the documented FluidSynth synth.overflow.* defaults (doc/fluidsettings.xml). */
+static void tsf_overflow_weights_default(tsf_overflow_weights* w)
+{
+	w->percussion = 4000.0f;
+	w->released = -2000.0f;
+	w->sustained = -1000.0f;
+	w->age = 1000.0f;
+	w->volume = 500.0f;
+	w->important = 5000.0f;
+}
+
 struct tsf_channel
 {
 	unsigned short presetIndex, bank, pitchWheel, midiPan, midiVolume, midiExpression, midiRPN, midiData : 14, sustain : 1, sostenuto : 1;
@@ -864,6 +926,7 @@ struct tsf_channel
 	unsigned char keyPressure[128]; /* last CC25 value per key (0..127) */
 	int filePartTranspose;   /* E6: GS 40 1x 16 / XG 02 nn 08 (melodic only), semitones -24..+24, default 0 */
 	float userGain;          /* E4: app master-gain multiplier for this channel, default 1.0 */
+	unsigned char important; /* E9: "important" channel flag (tsf_channel_set_important); adds the overflow.important score to its voices */
 };
 
 struct tsf_channels
@@ -1863,6 +1926,59 @@ static void tsf_voice_endquick(tsf* f, struct tsf_voice* v)
 	}
 }
 
+/* E9: overflow (voice stealing) score of a voice. A HIGHER score means the
+ * voice is more important and therefore less likely to be stolen: when every
+ * voice is busy and a maximum voice count is set (tsf_set_max_voices), the
+ * voice with the LOWEST score is the one that is killed.
+ *
+ * The terms and their defaults follow the documented meaning of FluidSynth's
+ * synth.overflow.* settings (doc/fluidsettings.xml):
+ *   percussion +4000  score added to voices on a percussion channel: "a higher
+ *                     priority and less chance of being killed"
+ *   released   -2000  added to voices "that have already received a note-off
+ *                     event", which are "killed first in an overflow situation"
+ *   sustained  -1000  added to voices held by the sustain pedal: they are
+ *                     "considered less important and are more likely to be
+ *                     killed"
+ *   important  +5000  added to voices on a channel marked "important"
+ *   volume      +500  setting multiplied by "the voice volume, normalized to a
+ *                     value between 0 and 1": louder voices are protected
+ *   age        +1000  the weight is "divided by the number of seconds this
+ *                     voice has been active", so a voice that has just started
+ *                     scores highest and older voices score lower (and are
+ *                     therefore stolen first)
+ * The age term is weight / (1 + seconds active) rather than the raw reciprocal:
+ * a voice started in the same block as the note that caused the overflow would
+ * otherwise score millions and out-rank the important-channel bonus, which
+ * would break "the melody on the important channel survives a dense chord".
+ * It still falls monotonically with age, so an old voice always scores below a
+ * new one. */
+static float tsf_voice_overflow_score(tsf* f, struct tsf_voice* v)
+{
+	struct tsf_channel* c = TSF_NULL;
+	float score = 0.0f, amplitude, ageSeconds;
+
+	if (f->channels && v->playingChannel >= 0 && v->playingChannel < f->channels->channelNum)
+		c = &f->channels->channels[v->playingChannel];
+
+	if (c && c->drumFlag) score += f->overflowWeights.percussion;
+	if (v->ampenv.segment >= TSF_SEGMENT_RELEASE) score += f->overflowWeights.released;
+	if (v->heldSustain || v->heldSostenuto) score += f->overflowWeights.sustained;
+	if (c && c->important) score += f->overflowWeights.important;
+
+	/* Voice volume normalised to 0..1: the voice's own gain (everything except
+	 * the global gain) times the current amplitude-envelope level. */
+	amplitude = tsf_decibelsToGain(v->noteGainDB - f->globalGainDB) * v->ampenv.level;
+	if (!(amplitude > 0.0f)) amplitude = 0.0f; else if (amplitude > 1.0f) amplitude = 1.0f;
+	score += f->overflowWeights.volume * amplitude;
+
+	ageSeconds = (f->outSampleRate > 0.0f ? (float)(f->sampleClock - v->startSample) / f->outSampleRate : 0.0f);
+	if (!(ageSeconds > 0.0f)) ageSeconds = 0.0f;
+	score += f->overflowWeights.age / (1.0f + ageSeconds);
+
+	return score;
+}
+
 static void tsf_voice_calcpitchratio(struct tsf* f, struct tsf_voice* v, float pitchShift, float outSampleRate)
 {
 	/* v->voiceTranspose (E4 app master + E6 file master/part transpose, baked
@@ -2307,6 +2423,8 @@ static tsf* tsf_load_internal_ex(struct tsf_stream* stream, int validated_pcm, c
 			res->bankMode = TSF_BANK_GS; res->bankModeLocked = 0;
 			res->fileMasterVolume = 1.0f; /* every other E6 file layer defaults to 0 via the memset */
 			res->compatFlags = 0;         /* E8: SF2/FluidSynth level curves by default */
+			tsf_overflow_weights_default(&res->overflowWeights); /* E9: FluidSynth synth.overflow.* defaults */
+			res->sampleClock = 0;
 			res->fontSamples = floatBuffer;
 			res->fontSamples16 = shortBuffer;
 			res->sampleTotal = sampleCount;
@@ -2744,6 +2862,26 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 	int transposedKey = key + channelTranspose;
 	if (transposedKey < 0 || transposedKey > 127) return 1; // dropped, not clamped
 
+	/* E9: same-note retrigger. A note-on for a key that is already sounding on
+	 * the same channel RELEASES the old voice(s) instead of killing them, so
+	 * hitting the same key repeatedly (with the sustain pedal down, say) does
+	 * not stack up voices. A voice that is already in its release for that key
+	 * is dropped to free its slot, which keeps at most one live and one
+	 * releasing voice per key and channel (per region of a layered preset). */
+	{
+		int voiceChannel = f->channels ? f->channels->activeChannel : -1;
+		if (!(f->compatFlags & TSF_COMPAT_CLASSIC_VOICE_HANDLING))
+		{
+			struct tsf_voice *v = f->voices, *vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
+			for (; v != vEnd; v++)
+			{
+				if (v->playingPreset != preset_index || v->playingKey != key || v->playingChannel != voiceChannel) continue;
+				if (v->ampenv.segment >= TSF_SEGMENT_RELEASE) tsf_voice_kill(v);
+				else tsf_voice_end(f, v);
+			}
+		}
+	}
+
 	// Play all matching regions.
 	voicePlayIndex = f->voicePlayIndex++;
 	for (region = f->presets[preset_index].regions, regionEnd = region + f->presets[preset_index].regionNum; region != regionEnd; region++)
@@ -2764,30 +2902,48 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		{
 			if (f->maxVoiceNum)
 			{
-				// Voices have been pre-allocated and limited to a maximum, try to kill a voice off in its release envelope
-				int bestKillReleaseSamplePos = -999999999;
-				for (v = f->voices; v != vEnd; v++)
+				if (f->compatFlags & TSF_COMPAT_CLASSIC_VOICE_HANDLING)
 				{
-					if (v->ampenv.segment == TSF_SEGMENT_RELEASE)
-					{
-						// We're looking for the voice furthest into its release
-						int releaseSamplesDone = tsf_voice_envelope_release_samples(&v->ampenv, f->outSampleRate) - v->ampenv.samplesUntilNextSegment;
-						if (releaseSamplesDone > bestKillReleaseSamplePos)
-						{
-							bestKillReleaseSamplePos = releaseSamplesDone;
-							voice = v;
-						}
-					}
-				}
-				#ifndef TSF_NO_VOICE_STEALING
-				if (!voice)
-				{
-					// Nothing is releasing, steal the voice that has been playing the longest instead of dropping the new note
-					unsigned int bestAge = 0;
+					// Voices have been pre-allocated and limited to a maximum, try to kill a voice off in its release envelope
+					int bestKillReleaseSamplePos = -999999999;
 					for (v = f->voices; v != vEnd; v++)
 					{
-						unsigned int age = voicePlayIndex - v->playIndex;
-						if (v->playingPreset != -1 && (!voice || age > bestAge)) { bestAge = age; voice = v; }
+						if (v->ampenv.segment == TSF_SEGMENT_RELEASE)
+						{
+							// We're looking for the voice furthest into its release
+							int releaseSamplesDone = tsf_voice_envelope_release_samples(&v->ampenv, f->outSampleRate) - v->ampenv.samplesUntilNextSegment;
+							if (releaseSamplesDone > bestKillReleaseSamplePos)
+							{
+								bestKillReleaseSamplePos = releaseSamplesDone;
+								voice = v;
+							}
+						}
+					}
+					#ifndef TSF_NO_VOICE_STEALING
+					if (!voice)
+					{
+						// Nothing is releasing, steal the voice that has been playing the longest instead of dropping the new note
+						unsigned int bestAge = 0;
+						for (v = f->voices; v != vEnd; v++)
+						{
+							unsigned int age = voicePlayIndex - v->playIndex;
+							if (v->playingPreset != -1 && (!voice || age > bestAge)) { bestAge = age; voice = v; }
+						}
+					}
+					#endif
+				}
+				#ifndef TSF_NO_VOICE_STEALING
+				else
+				{
+					/* E9: score every sounding voice and steal the lowest one
+					 * (see tsf_voice_overflow_score). */
+					float bestScore = 0.0f;
+					for (v = f->voices; v != vEnd; v++)
+					{
+						float score;
+						if (v->playingPreset == -1) continue;
+						score = tsf_voice_overflow_score(f, v);
+						if (!voice || score < bestScore) { bestScore = score; voice = v; }
 					}
 				}
 				#endif
@@ -2824,6 +2980,7 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		 * re-asserts the same value on the channel path. */
 		voice->playingChannel = f->channels ? f->channels->activeChannel : -1;
 		voice->playIndex = voicePlayIndex;
+		voice->startSample = f->sampleClock; /* E9: voice age starts now */
 		voice->heldSustain = 0;
 		voice->heldSostenuto = 0;
 		voice->glideCents = 0.0f;
@@ -3350,6 +3507,7 @@ TSFDEF void tsf_render_float(tsf* f, float* buffer, int samples, int flag_mixing
 			tsf_voice_render(f, v, buffer, samples);
 	if (f->effects) tsf_effects_process(f, buffer, samples);
 	tsf_master_bus(f, buffer, samples);
+	f->sampleClock += (unsigned int)samples; /* E9: voice age clock */
 }
 
 static void tsf_channel_setup_voice(tsf* f, struct tsf_voice* v)
@@ -3414,6 +3572,7 @@ static struct tsf_channel* tsf_channel_init(tsf* f, int channel)
 		c->chorusSend = 0.0f;
 		c->chanPressure = 0;
 		c->drumFlag = (i == 9);  /* channel 10 (index 9) is the drum channel by default */
+		c->important = 0;        /* E9: not important until tsf_channel_set_important */
 		{ int j; for (j = 0; j < 128; j++) { c->cc[j] = 0; c->keyPressure[j] = 0; } }
 		c->cc[7] = 100; c->cc[10] = 64; c->cc[11] = 127;  /* GM power-on CC values */
 	}
@@ -4012,6 +4171,39 @@ TSFDEF int tsf_channel_is_drum(tsf* f, int channel)
 {
 	struct tsf_channel* c = tsf_channel_init(f, channel);
 	return (c ? (int)c->drumFlag : 0);
+}
+
+TSFDEF void tsf_set_overflow_weights(tsf* f, const tsf_overflow_weights* weights)
+{
+	if (!f) return;
+	if (weights) f->overflowWeights = *weights;
+	else tsf_overflow_weights_default(&f->overflowWeights);
+}
+
+TSFDEF void tsf_get_overflow_weights(tsf* f, tsf_overflow_weights* weights)
+{
+	if (!weights) return;
+	if (f) *weights = f->overflowWeights;
+	else tsf_overflow_weights_default(weights);
+}
+
+TSFDEF int tsf_channel_set_important(tsf* f, int channel, int on)
+{
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	if (!c) return 0;
+	c->important = (unsigned char)(on != 0);
+	return 1;
+}
+
+TSFDEF int tsf_channel_is_important(tsf* f, int channel)
+{
+	struct tsf_channel* c = tsf_channel_init(f, channel);
+	return (c ? (int)c->important : 0);
+}
+
+TSFDEF int tsf_get_voice_count(tsf* f)
+{
+	return tsf_active_voice_count(f);
 }
 
 /* GS reverb presets from Roland SC-88/88Pro documentation.

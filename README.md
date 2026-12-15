@@ -130,7 +130,28 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E7 — Portamento per MIDI**  
+**Latest: E9 — Same-note retrigger and weighted voice stealing**  
+A note-on for a key that is already sounding on the same channel now **releases**
+the old voice (it used to stack a new voice next to it, so 16 repeats of one key
+with CC64 sustain on left 16 voices); a voice of that key that was already in
+its release is dropped to free the slot, which leaves at most one live and one
+releasing voice per key and channel. When every voice is busy and
+`tsf_set_max_voices` is set, the engine now scores every voice and steals the
+lowest instead of the old "furthest into release, else oldest" rule. The score
+follows the documented meaning of FluidSynth's `synth.overflow.*` settings:
+percussion (the E5 drum flag, never `channel == 9`) +4000, released -2000,
+sustained -1000, age 1000, volume 500, important +5000. The weights are
+adjustable with `tsf_set_overflow_weights(f, w)` (`TSF_NULL` restores the
+defaults) and a channel is marked with `tsf_channel_set_important(f, ch, on)`
+(an app-owned flag that survives CC121 and the GM/GS/XG resets). `tsf_get_voice_count`
+is the new read-only voice-count accessor. `tsf_set_compat(f,
+TSF_COMPAT_CLASSIC_VOICE_HANDLING)` restores the pre-E9 behaviour. Neither
+change touches the default render (no same-key retrigger and under 128 voices in
+the baseline material), so the baselines are unchanged (`f47aab2025f11bf4` O2 /
+`2b048a59a25847b3` O0). `tests/retrigger.c` (42 checks) pins the retrigger, each
+score term, the important-channel survival, the compat switch and the defaults.
+
+**Previous: E7 — Portamento per MIDI**  
 Portamento now follows MIDI 1.0 instead of the old "CC65 is a time" reading:
 CC65 ≥ 64 is the **portamento switch**, CC5 (MSB) + CC37 (LSB) are the **14-bit
 time**, and CC84 (portamento control) makes the **next** note-on glide from the
