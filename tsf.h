@@ -3306,6 +3306,11 @@ TSFDEF int tsf_set_chorus(tsf* f, int nr_voices, float level, float speed_hz, fl
 	return 1;
 }
 
+/* Freeverb tunings at 44.1 kHz (Jezar's public-domain Freeverb: 8 comb delays
+ * and 4 allpass delays per side, one Freeverb chain per stereo side). */
+static const int freeverb_comb_tunes[8] = { 1116, 1188, 1277, 1356, 1441, 1533, 1630, 1717 };
+static const int freeverb_ap_tunes[4] = { 556, 441, 225, 119 };
+
 TSFDEF int tsf_set_reverb_params(tsf* f, float roomsize, float damping, float width, float level)
 {
 	struct tsf_effects* e;
@@ -3324,22 +3329,22 @@ TSFDEF int tsf_set_reverb_params(tsf* f, float roomsize, float damping, float wi
 	if (level > 0.0f)
 	{
 		/* Fixed comb / allpass tunings scaled to the output sample rate. */
-		static const int combTune[TSF_FX_COMBS] = { 1116, 1188, 1277, 1356 };
-		static const int apTune[TSF_FX_ALLPASS] = { 556, 441 };
 		reverbSize = 0;
 		for (i = 0; i < TSF_FX_COMBS; i++)
 		{
+			int len = (int)(freeverb_comb_tunes[i] * f->outSampleRate / 44100.0f);
+			if (len < 1) len = 1;
+			e->combLen[i] = len;
 			e->combOffset[i] = reverbSize;
-			e->combLen[i] = (int)(combTune[i] * f->outSampleRate / 44100.0f);
-			if (e->combLen[i] < 32) e->combLen[i] = 32;
-			reverbSize += e->combLen[i];
+			reverbSize += len;
 		}
 		for (i = 0; i < TSF_FX_ALLPASS; i++)
 		{
+			int len = (int)(freeverb_ap_tunes[i] * f->outSampleRate / 44100.0f);
+			if (len < 1) len = 1;
+			e->apLen[i] = len;
 			e->apOffset[i] = reverbSize;
-			e->apLen[i] = (int)(apTune[i] * f->outSampleRate / 44100.0f);
-			if (e->apLen[i] < 16) e->apLen[i] = 16;
-			reverbSize += e->apLen[i];
+			reverbSize += len;
 		}
 		if (e->reverbSize != reverbSize)
 		{
@@ -3350,8 +3355,8 @@ TSFDEF int tsf_set_reverb_params(tsf* f, float roomsize, float damping, float wi
 				if (!e->reverb[ch]) { e->reverbSize = 0; return 0; }
 				TSF_MEMSET(e->reverb[ch], 0, sizeof(float) * (size_t)reverbSize);
 			}
+			e->reverbSize = reverbSize;
 		}
-		e->reverbSize = reverbSize;
 		for (i = 0; i < TSF_FX_COMBS; i++) e->combPos[i] = 0;
 		for (i = 0; i < TSF_FX_ALLPASS; i++) e->apPos[i] = 0;
 	}
@@ -4273,10 +4278,6 @@ static const struct { float roomsize, damp, width, level; } gs_reverb_presets[8]
 	{ 0.5f,  0.3f,  50.0f,  0.7f },  /* 6: Delay */
 	{ 0.5f,  0.3f,  50.0f,  0.7f },  /* 7: Panning Delay */
 };
-
-/* Freeverb tunings at 44.1 kHz */
-static const int freeverb_comb_tunes[8] = { 1116, 1188, 1277, 1356, 1441, 1533, 1630, 1717 };
-static const int freeverb_ap_tunes[4] = { 556, 441, 225, 119 };
 
 /* GS chorus presets: nr_voices, level, speed_hz, depth_ms, type (0=sine, 1=square) */
 static const struct { int nr; float level; float speed; float depth; int type; } gs_chorus_presets[8] =
