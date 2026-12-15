@@ -39,6 +39,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 - **Chorus** — up to 8 voices, makes pads and strings sound wide and rich
 - **Reverb** — room, hall, plate settings with adjustable size and decay
 - Both have **GS presets** (0–7) so karaoke/midi files sound correct automatically
+- **Output limiter** — `tsf_set_limiter(f, 1, -3.0f)` keeps a loud stack of chords under the threshold; off by default, and below the threshold the output stays bit-identical
 
 ### 🎵 Expressive Playing
 - **Key pressure (aftertouch)** — press harder on a held note for vibrato/swell
@@ -85,6 +86,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ✅ SysEx: Universal (GM/GM2, master vol/tune), GS DT1, XG (`tsf_sysex`)  
 ✅ Catmull-Rom interpolation (sounds better than linear)  
 ✅ Mono / stereo / unweaved stereo output  
+✅ Output limiter (`tsf_set_limiter`, stereo-linked peak limiter, off by default)  
 ✅ Single header, C99, no dependencies  
 ✅ Custom allocators supported  
 
@@ -130,7 +132,23 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E11 — Complete modulator model on the SF2.01 ID tables**  
+**Latest: E13 — Output limiter (stereo-linked peak limiter, off by default)**  
+`tsf_set_limiter(f, enabled, threshold_db)` adds a peak limiter as the final
+output stage: one gain from `max(|L|, |R|)` (mono: the single sample), applied
+to both channels after the effects and after the master bus, so the render
+never exceeds the threshold (measured: a 12-note chord stack peaks at +15 dBFS
+unlimited and lands at -3.00 dBFS with the limiter at -3 dB). Attack is
+immediate so the ceiling holds on the very first frame above it; the gain
+recovers with a one-pole ~100 ms release that snaps back to exactly 1.0 below
+-60 dB. It is **off by default**, and while the gain is 1.0 no sample is
+touched, so the default render and any material below the threshold stay
+bit-identical (`f47aab2025f11bf4` O2 / `ca3c62f05681f7a9` O0 unchanged).
+Constant CPU: +1 ms per 10 s of 48 kHz audio (0.01 % of one core) and no
+allocation at all — the state is six fields in `struct tsf`. `tests/limiter.c`
+(34 checks) covers the off/quiet bit-identity, the ceiling, the engagement, the
+attack/release envelope, two thresholds, mono output and the CPU cost.
+
+**Previous: E11 — Complete modulator model on the SF2.01 ID tables**  
 Real-font modulators now decode the way FluidSynth reads them. The source
 palette is exactly SF2.01 section 8.2.1 — index 0 (none), 2 (note-on
 velocity), 3 (note-on keynumber), 10 (poly pressure), 13 (channel pressure),

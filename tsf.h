@@ -299,6 +299,23 @@ TSFDEF int tsf_set_chorus_preset(tsf* f, int preset);
  * not the effects stage is currently active. */
 TSFDEF int tsf_set_reverb_predelay(tsf* f, float ms);
 
+/* E13: output limiter. A stereo-linked peak limiter on the final output stage
+ * (after the effects and after the E6 master bus), so the rendered signal
+ * never exceeds the threshold.
+ *   enabled: 0 = bypass (the DEFAULT: the output is bit-identical to a build
+ *            without the limiter), 1 = limit
+ *   threshold_db: the output ceiling in dBFS, clamped to [-60, 0]
+ * One gain is derived from max(|L|, |R|) and applied to both channels (mono
+ * output limits its single channel). Attack is immediate; the gain recovers
+ * with a one-pole release of ~100 ms. While the signal stays below the
+ * threshold the gain is exactly 1.0 and no sample is touched, so quiet
+ * material renders bit-identically with the limiter on or off.
+ * Constant CPU: a few operations per frame, no allocation (safe in the render
+ * thread). The state is not cleared by tsf_reset (like the effect buffers, it
+ * is transport-adjacent filter state: a seek does not reset the effect
+ * reverb tail either). Returns 1. */
+TSFDEF int tsf_set_limiter(tsf* f, int enabled, float threshold_db);
+
 // Set the maximum number of voices to play simultaneously
 // Depending on the soundfond, one note can cause many new voices to be started,
 // so don't keep this number too low or otherwise sounds may not play.
@@ -696,6 +713,17 @@ struct tsf
 	 * linear velocity + cubed CC7/CC11 curve and unscaled initial attenuation. */
 	int compatFlags;
 	int effectsLocked; /* E10: when 1, sysex macros for effects are ignored */
+
+	/* E13 output limiter. Stereo-linked peak limiter, the final output
+	 * stage (after the effects and the master bus). OFF by default and, while
+	 * the signal stays below the threshold, the gain is exactly 1.0 so the
+	 * output is bit-identical to a render without a limiter. */
+	int limiterEnabled;         /* 0 (default) = bypassed entirely */
+	float limiterThresholdDB;   /* threshold in dBFS, clamped to [-60, 0] */
+	float limiterThresholdLin;  /* 10^(dB/20) of the threshold, precomputed */
+	float limiterReleaseCoef;   /* one-pole release coefficient (~100 ms) */
+	float limiterGain;          /* current linked gain, 1.0 = no reduction */
+	float limiterRate;          /* sample rate the coefficient was built for */
 
 	/* Lazy loading */
 	unsigned int lazyFlags;              /* TSF_LOAD_LAZY_SAMPLES | TSF_LOAD_PREFETCH_NEXT */
@@ -2582,6 +2610,8 @@ static tsf* tsf_load_internal_ex(struct tsf_stream* stream, int validated_pcm, c
 			res->bankMode = TSF_BANK_GS; res->bankModeLocked = 0;
 			res->fileMasterVolume = 1.0f; /* every other E6 file layer defaults to 0 via the memset */
 			res->compatFlags = 0;         /* E8: SF2/FluidSynth level curves by default */
+			res->limiterEnabled = 0;      /* E13: the output limiter is off by default */
+			res->limiterGain = 1.0f;
 			tsf_overflow_weights_default(&res->overflowWeights); /* E9: FluidSynth synth.overflow.* defaults */
 			res->sampleClock = 0;
 			res->fontSamples = floatBuffer;
@@ -3753,6 +3783,131 @@ static void tsf_master_bus(tsf* f, float* buffer, int samples)
 		}
 }
 
+/* E13 output limiter: the final output stage. Called from tsf_render_float
+ * after the effects and after the E6 master bus, so the ceiling applies to
+ * exactly what the caller receives, in every output mode.
+ *
+ * Algorithm (constant CPU, no allocation, a handful of ops per frame):
+ *   peak   = max(|L|, |R|)            (mono: |sample|) - one linked gain
+ *   target = peak > threshold ? threshold / peak : 1.0
+ *   gain  -= attack  when target < gain   (immediate: see below)
+ *   gain  += release when target > gain   (one-pole, ~100 ms)
+ *   apply gain to L and R (mono: to the sample)
+ *
+ * Attack: the gain is set to the target in the frame that needs reduction.
+ * A one-pole attack (even a 1 ms one) approaches its target asymptotically
+ * from above, so it would let a step transient (a full chord on a zero
+ * crossing) overshoot the ceiling by up to 10+ dB for several ms; the
+ * acceptance criterion is "never above threshold + 0.1 dB", so the attack
+ * budget is spent as 0 ms. Release is the one-pole, tau = 100 ms, and it
+ * snaps to exactly 1.0f once the remaining reduction is below 1e-3
+ * (-60 dB, under half a 16-bit LSB), which restores the bit-exact bypass for
+ * the following frames. The snap level is also a float-precision floor: near
+ * 1.0 one ulp is 6e-8, so once (1 - gain) drops below ~1.3e-4 the one-pole
+ * increment (1 - gain) * releaseCoef falls under half an ulp and the gain
+ * would stall there forever. 1e-3 leaves ~4 ulps of headroom.
+ *
+ * Bit identity: while the gain is 1.0f (limiter off, or nothing has ever
+ * crossed the threshold, or the release has snapped back) no sample is
+ * touched at all, so the arithmetic of the render path is unchanged. */
+#define TSF_LIMITER_RELEASETIME 0.100f
+#define TSF_LIMITER_SNAP 1e-3f
+
+static void tsf_limiter_process(tsf* f, float* buffer, int samples)
+{
+	int i, mode = f->outputmode;
+	float thr = f->limiterThresholdLin;
+	float g = f->limiterGain;
+	float rel = f->limiterReleaseCoef;
+	if (!(thr > 0.0f)) return;
+	if (f->limiterRate != f->outSampleRate)
+	{
+		/* the output rate changed after tsf_set_limiter: rebuild the release
+		 * coefficient for the new rate (once, not per sample) */
+		float sr = (f->outSampleRate > 0.0f ? f->outSampleRate : 44100.0f);
+		rel = 1.0f - TSF_EXPF(-1.0f / (TSF_LIMITER_RELEASETIME * sr));
+		f->limiterReleaseCoef = rel;
+		f->limiterRate = f->outSampleRate;
+	}
+	if (mode == TSF_MONO)
+	{
+		for (i = 0; i < samples; i++)
+		{
+			float s = buffer[i], peak = (s < 0.0f ? -s : s);
+			if (peak > thr)
+			{
+				float tg = thr / peak;
+				if (tg < g) g = tg; else if (g < 1.0f) g += (tg - g) * rel;
+			}
+			else if (g < 1.0f)
+			{
+				g += (1.0f - g) * rel;
+				if (g > 1.0f - TSF_LIMITER_SNAP) g = 1.0f;
+			}
+			if (g < 1.0f) buffer[i] = s * g;
+		}
+	}
+	else if (mode == TSF_STEREO_UNWEAVED)
+	{
+		for (i = 0; i < samples; i++)
+		{
+			float l = buffer[i], r = buffer[samples + i];
+			float al = (l < 0.0f ? -l : l), ar = (r < 0.0f ? -r : r);
+			float peak = (al > ar ? al : ar);
+			if (peak > thr)
+			{
+				float tg = thr / peak;
+				if (tg < g) g = tg; else if (g < 1.0f) g += (tg - g) * rel;
+			}
+			else if (g < 1.0f)
+			{
+				g += (1.0f - g) * rel;
+				if (g > 1.0f - TSF_LIMITER_SNAP) g = 1.0f;
+			}
+			if (g < 1.0f) { buffer[i] = l * g; buffer[samples + i] = r * g; }
+		}
+	}
+	else
+	{
+		for (i = 0; i < samples; i++)
+		{
+			float l = buffer[i * 2], r = buffer[i * 2 + 1];
+			float al = (l < 0.0f ? -l : l), ar = (r < 0.0f ? -r : r);
+			float peak = (al > ar ? al : ar);
+			if (peak > thr)
+			{
+				float tg = thr / peak;
+				if (tg < g) g = tg; else if (g < 1.0f) g += (tg - g) * rel;
+			}
+			else if (g < 1.0f)
+			{
+				g += (1.0f - g) * rel;
+				if (g > 1.0f - TSF_LIMITER_SNAP) g = 1.0f;
+			}
+			if (g < 1.0f) { buffer[i * 2] = l * g; buffer[i * 2 + 1] = r * g; }
+		}
+	}
+	f->limiterGain = g;
+}
+
+TSFDEF int tsf_set_limiter(tsf* f, int enabled, float threshold_db)
+{
+	float sr;
+	if (!f) return 0;
+	if (threshold_db < -60.0f) threshold_db = -60.0f; /* keep 10^(dB/20) > 0 */
+	if (threshold_db > 0.0f) threshold_db = 0.0f;     /* a ceiling above 0 dBFS is not a limiter */
+	f->limiterThresholdDB = threshold_db;
+	f->limiterThresholdLin = tsf_decibelsToGain(threshold_db);
+	f->limiterEnabled = (enabled ? 1 : 0);
+	sr = (f->outSampleRate > 0.0f ? f->outSampleRate : 44100.0f);
+	f->limiterReleaseCoef = 1.0f - TSF_EXPF(-1.0f / (TSF_LIMITER_RELEASETIME * sr));
+	f->limiterRate = f->outSampleRate;
+	/* start (and restart) from unity: enabling the limiter never boosts or
+	 * ducks the first frames, and a disable/enable pair is a clean slate */
+	f->limiterGain = 1.0f;
+	return 1;
+}
+
 TSFDEF void tsf_render_float(tsf* f, float* buffer, int samples, int flag_mixing)
 {
 	struct tsf_voice *v = f->voices, *vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
@@ -3770,6 +3925,7 @@ TSFDEF void tsf_render_float(tsf* f, float* buffer, int samples, int flag_mixing
 			tsf_voice_render(f, v, buffer, samples);
 	if (f->effects) tsf_effects_process(f, buffer, samples);
 	tsf_master_bus(f, buffer, samples);
+	if (f->limiterEnabled) tsf_limiter_process(f, buffer, samples); /* E13: final output stage */
 	f->sampleClock += (unsigned int)samples; /* E9: voice age clock */
 }
 

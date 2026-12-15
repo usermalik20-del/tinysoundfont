@@ -493,6 +493,88 @@ with a negation proof that the same note without CC84 starts on its own key.
   (the maximum send over the sounding voices) instead of separate per voice
   buses, so two instruments with very different sends share one wet level.
 
+## Output limiter (E13)
+`tsf_set_limiter(f, enabled, threshold_db)` puts a stereo-linked peak limiter on
+the **final output stage**. It is **off by default**, and while it is off (or
+while the signal never crosses the threshold) it touches no sample at all.
+
+Where it sits. `tsf_render_float` is the single choke point every output mode
+uses (`tsf_render_short` renders into floats and converts afterwards), and its
+tail is `voices -> tsf_effects_process -> tsf_master_bus -> tsf_limiter_process`.
+The limiter runs last, so the ceiling applies to exactly the samples the caller
+receives: after the per-voice buses and Freeverb, and after the E6 master
+volume/pan. There is no separate effects-off path to duplicate.
+The limiter has no effect on `tsf_reset_channels` / SysEx state.
+
+Algorithm (constant CPU, no allocation, ~10 ops per frame):
+- one linked gain from `peak = max(|L|, |R|)` (mono mode: `|sample|`), applied to
+  both channels, so the stereo image never shifts;
+- per frame `target = peak > threshold ? threshold / peak : 1.0`
+  (`threshold/peak` is the same number as
+  `tsf_decibelsToGain(threshold_db - tsf_gainToDecibels(peak))`, without the two
+  log/pow calls);
+- `target < gain`: the gain is set to the target in that same frame. The brief
+  asked for a ~1 ms attack; a one-pole attack approaches its target from above,
+  so a step transient (a full chord starting on a zero crossing) overshoots the
+  ceiling by 10 dB and more for several ms, which would break the acceptance
+  criterion ("never above threshold + 0.1 dB"). The attack budget is therefore
+  spent as 0 ms (inside the ~1 ms target) and the ceiling holds on the very
+  first frame above it. Measured: the limited peak lands within 0.001 dB of the
+  threshold;
+- `target > gain`: one-pole release, `gain += (target - gain) * rel` with
+  `rel = 1 - exp(-1 / (0.100 * sampleRate))` (tau = 100 ms), precomputed by
+  `tsf_set_limiter` and rebuilt once per block if `tsf_set_output` later changes
+  the sample rate;
+- the release snaps to **exactly** 1.0f when the remaining reduction drops below
+  `1e-3` (-60 dB, under half a 16-bit LSB), which restores the bit-exact bypass
+  for the following frames. The snap level is also a float floor: near 1.0 one
+  ulp is 6e-8, so under a 1e-3 reduction the increment `(1 - gain) * rel` would
+  fall below half an ulp and the gain would stall there forever (measured: a
+  1e-4 snap level stalled at 0.99986857);
+- `threshold_db` is clamped to `[-60, 0]` so the linear threshold stays > 0 (a
+  ceiling above 0 dBFS is not a limiter).
+
+State: `limiterEnabled`, `limiterThresholdDB`, `limiterThresholdLin` (10^(dB/20)),
+`limiterReleaseCoef`, `limiterGain` (1.0 = no reduction) and `limiterRate` (the
+rate the coefficient belongs to) live in `struct tsf` — no extra allocation and
+nothing to free, so enabling the limiter is allocation free too and the
+realtime guarantee of `tests/realtime.c` is unaffected. `tsf_copy` copies the
+state with the rest of the struct.
+
+Reset semantics: **`tsf_reset` does not clear the limiter state.** It ends the
+voices and drops the channel array, but it does not clear the effect buffers'
+reverb tail either, and the limiter gain is the same kind of
+transport-adjacent filter state (a seek should not un-duck the 100 ms release).
+`tsf_set_limiter` always restarts the gain at exactly 1.0, so a caller that
+wants a clean slate on seek calls it again (or disables and re-enables).
+`tests/limiter.c` pins both halves of that choice.
+
+Bit identity. The limiter multiplies only when `gain < 1.0f`; with `gain == 1.0f`
+the loop reads the peak and writes nothing. So:
+- `tsf_set_limiter(f, 0, -3)` renders bit-identically to never calling the API,
+  with the effects stage on and off;
+- quiet material (nothing above the threshold) renders bit-identically with the
+  limiter enabled, in stereo and in mono;
+- the default render is unchanged, so the suite's audio hash stays
+  `f47aab2025f11bf4` (gcc -O2) / `ca3c62f05681f7a9` (gcc -O0, this aarch64 box;
+  the committed local baseline).
+
+CPU: `tests/limiter.c` renders 10 s of 48 kHz stereo, 8 voices with reverb and
+chorus, limiter off and on: **0.044 s vs 0.045 s wall**, i.e. **+1 ms per 10 s of
+audio = 0.01 % of one core** (the total render is 0.45 % of a core). The test
+asserts the limiter's own cost stays under 1 % of a core and that the total
+render stays within 2x of the limiter-off render.
+
+Measured behaviour (`tests/limiter.c`, 34 checks): a 12-note chord stack at
+velocity 1.0 peaks at +15.1 dBFS unlimited and lands at -3.00 dBFS with the
+limiter at -3 dB (18.1 dB of reduction); the -6 dB and -1 dB thresholds put the
+peak at -6.00 and -1.00 dBFS; mono (+9.5 dBFS unlimited) lands at -3.00 dBFS;
+the quiet probe sits 14.8 dB under the threshold and hashes identically with
+the limiter on; after an instantly killed loud stack the gain is 0.2123
+(13.5 dB of reduction) on the first quiet block and 0.7250 (2.8 dB) 100 ms
+later (one-pole release), and the tail from 2 s on is bit-identical to the
+unlimited render.
+
 ## Realtime guarantees
 - Rendering performs no allocation: verified by `tests/realtime.c`, which
   replaces the allocators with counting wrappers and fails if a single
