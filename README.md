@@ -42,7 +42,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 
 ### 🎵 Expressive Playing
 - **Key pressure (aftertouch)** — press harder on a held note for vibrato/swell
-- **Portamento** — slide between notes (like a guitar or synth lead)
+- **Portamento glide** — slide between notes (glissando ramp; per-MIDI CC65/CC5 time is E7)
 - **Sostenuto pedal** — hold bass notes while playing melody over them
 - **Pitch bend, mod wheel, channel pressure** — all standard MIDI controls work
 
@@ -75,8 +75,8 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 
 ✅ SF2 and SF3 (.sf3 with Ogg Vorbis)  
 ✅ Chorus + Reverb (GS preset compatible)  
-✅ Poly pressure / aftertouch (CC25)  
-✅ Portamento / glide (CC65 + glissando)  
+✅ Key (poly) + channel pressure (CC25)  
+✅ Portamento / glide (glissando; per-MIDI CC65/CC5 time pending, E7)  
 ✅ Sostenuto pedal (CC66)  
 ✅ **Lazy sample loading** (metadata-only; sample bytes read on demand from caller-owned memory or an owned mmap — bit-identical to eager)  
 ✅ Pitch bend, mod wheel, channel pressure  
@@ -96,7 +96,6 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 - GS Tone Modify 1–8 (`40 1x 30–37`) and the GS/XG reverb/chorus **type**
   macros (`40 01 xx`, XG `02 01 …`) — acknowledged, not implemented (E10/E12)
 - Per-voice effect sends (effects are global mix)
-- Lazy sample loading — **implemented** (metadata-only load; the smpl chunk is never decoded — the engine taps sample bytes directly from the caller-owned source, so lazy output is bit-identical to eager; `tsf_prefetch_preset` warms the pages a preset will read)
 
 ---
 
@@ -110,6 +109,19 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 
 ---
 
+## Vendoring downstream
+
+`tools/pack-vendor.sh <git-ref>` (default: HEAD) extracts the downstream vendor
+set — `tsf.h`, `tsf_playback.h`, `LICENSE`, `HARDENING.md` — from that commit
+into `dist/vendor/` and writes a `PROVENANCE.json` manifest (ref, full commit
+SHA, sha256 and byte size per file). A downstream app copies `dist/vendor/`
+into its tree and verifies the pinned hashes on every build; `git tag
+kanta-vendor-<short-sha>` the pinned commit so the ref is reproducible.
+KANTA's `apps/android/app/src/main/cpp/vendor/` (with its own `PROVENANCE.json`)
+is the reference consumer.
+
+---
+
 ## License
 
 MIT — free for commercial use, no attribution required in binary. Based on SFZero by Steve Folta.
@@ -118,7 +130,18 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E8 — Levels like SF2 and FluidSynth**  
+**Latest: E16 — Truthful docs and vendor packaging**
+Docs audited against the code and corrected: the lazy-loading bullet sat under
+"Not Supported (Yet)" while marked implemented (removed — the checklist line is
+the truth); portamento lines now say per-MIDI CC65/CC5 time is pending (E7);
+the aftertouch line distinguishes key (poly) pressure (modulator source 10,
+127 at note-on, `tsf_channel_key_pressure` updates it) from channel pressure
+(CC25, source 13). `HARDENING.md` dropped its stale "poly (key) pressure is
+not tracked" line. New `tools/pack-vendor.sh <git-ref>` extracts the vendor set
+with a `PROVENANCE.json` manifest (commit SHA + sha256 per file) for
+reproducible downstream pins. No audio change; baselines unchanged.
+
+**Previous: E8 — Levels like SF2 and FluidSynth**
 The default level curves now follow the SF2 spec / FluidSynth: velocity
 attenuation is `min(96, -40*log10(vel))` (was the linear `20*log10(1/vel)`);
 CC7 and CC11 each contribute `min(96, -40*log10(cc/127))` dB and the two terms
@@ -169,7 +192,7 @@ E4 does not change the default render; baselines unchanged
 (`a585591487d036af` O2 / `5f0a0a29a791fb1c` O0).
 
 **Previous: E5 — Bank select, drum channels and program change (mode-aware)**  
-Bank selection was mode-agnostic (`bank = (CC0<<7)|CC32`, so GS `CC0=8` gave bank 1024 → bank 0). Now `tsf_channel_program_change(f, ch, program)` resolves the preset from a selectable bank mode (`tsf_set_bank_mode`: GS [default], GM, GM2, XG, MMA; `tsf_lock_bank_mode` pins it), the channel's CC0/CC32 and its drum flag, applying the per-mode rules and fallbacks (melodic exact→bank 0→keep current; drum exact kit→(128,kit)→(128,0)). `tsf_resolve_preset(f, msb, lsb, program, is_drum)` is the pure (const) version for preloading a song's instruments (KANTA C6). `tsf_channel_set_presetnumber` is unchanged. New multi-bank fixture `examples/multibank.sf2` (`tools/make-multibank-fixture.py`) + `tests/bank.c` pin the mode table, fallbacks and the prove-it-first (GS CC0=8 → bank 8). E5 does not change the default render, so baselines are unchanged (`a585591487d036af` O2). KANTA-side wiring (CC0/CC32/PC through the JNI, prefetch via `tsf_resolve_preset`) is the follow-on app package.
+Bank selection was mode-agnostic (`bank = (CC0<<7)|CC32`, so GS `CC0=8` gave bank 1024 → bank 0). Now `tsf_channel_program_change(f, ch, program)` resolves the preset from a selectable bank mode (`tsf_set_bank_mode`: GS [default], GM, GM2, XG, MMA; `tsf_lock_bank_mode` pins it), the channel's CC0/CC32 and its drum flag, applying the per-mode rules and fallbacks (melodic exact→bank 0→keep current; drum exact kit→(128,kit)→(128,0)). `tsf_resolve_preset(f, msb, lsb, program, is_drum)` is the pure (const) version for preloading a song's instruments (KANTA C6). `tsf_channel_set_presetnumber` is unchanged. New multi-bank fixture `examples/multibank.sf2` (`tools/make-multibank-fixture.py`) + `tests/bank.c` pin the mode table, fallbacks and the prove-it-first (GS CC0=8 → bank 8). E5 does not change the default render, so baselines are unchanged (`a585591487d036af` O2). KANTA-side wiring (CC0/CC32/PC through the JNI, prefetch via `tsf_resolve_preset`) landed in KANTA PR #238 (merged 2026-12-15).
 
 **Previous: E3 — Resets that follow MIDI (GM power-on + CC121)**  
 `tsf_reset_channels(f)` resets every channel in place (no free, no alloc) to GM power-on defaults (program 0, bank 0, CC7 = 100, CC10 = 64, CC11 = 127, CC91 = 0, CC93 = 0, range 2, tuning 0, key shift 0, drum flag only on channel 10); GM System On / GS Reset / XG System On will call it (E6). CC121 (ALL_PARAMS_CHANGE) now follows the KANTA reset contract: it resets pitch bend, channel + poly pressure, CC1, CC11 → 127, CC64–69 (releasing pedal-held notes) and RPN/NRPN, and **keeps** program, bank, CC7, CC10, CC91–95, CC70–79, pitch-bend range, fine/coarse tuning and key shift — the old handler wiped volume, pan, bank, tuning, range and key shift. `tsf_channel_init` now starts channels at the same GM power-on state (most visibly CC7 = 100 instead of full scale), which changes the default level of channels with no explicit CC7; baselines re-recorded (`a585591487d036af` O2 / `5f0a0a29a791fb1c` O0, deterministic). `tsf_channel_set_drum` / `tsf_channel_is_drum` expose the new drum flag (E5 consumes it). `tests/resets.c` pins it, including fresh-channel == reset-channel.

@@ -375,4 +375,3 @@ clean half-scale anchor (12.04 / 18.06 / 6.02 dB), the CC7+CC11 additivity, the
 ## Not claimed
 - No ASan/UBSan run happens on the local ARM64 emulator (libasan/libubsan cannot
   be linked and optimized builds SIGILL there); sanitizer evidence comes from CI.
-- Poly (key) pressure is not tracked; modulators that use it evaluate to 0.
