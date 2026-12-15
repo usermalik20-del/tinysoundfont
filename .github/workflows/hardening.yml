@@ -108,6 +108,26 @@ jobs:
       - name: Run hardening test suite on AArch64
         run: bash tests/run-tests.sh
 
+  parity:
+    name: A/B parity vs FluidSynth (informational)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install FluidSynth
+        run: sudo apt-get update && sudo apt-get install -y fluidsynth python3-numpy
+      - name: Show toolchain
+        run: gcc --version | head -1 && fluidsynth --version 2>&1 | head -1
+      - name: Run the A/B parity harness
+        run: python3 tools/ab/run_ab.py
+      - name: Upload the parity report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ab-parity-report
+          path: |
+            tools/ab/out/ab-report.md
+            tools/ab/out/ab-report.json
+
   baseline-record:
     name: Record audio hash baselines (informational)
     if: github.event_name == 'workflow_dispatch'

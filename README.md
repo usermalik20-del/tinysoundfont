@@ -130,7 +130,21 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E9 — Same-note retrigger and weighted voice stealing**  
+**Latest: E1 — A/B parity harness against FluidSynth**  
+"Parity" now has a number. `tools/ab/` renders the full Appendix-D
+conformance corpus (a synthetic multi-bank SoundFont plus 16 MIDI files) with
+this engine and FluidSynth 2.x and scores five weighted categories:
+conformance 40 %, channel balance 25 %, pitch and timing 15 %, timbre 10 %,
+effects 10 %. First recorded baseline: **75 %** (conformance 8/16). Every
+failing check is a real gap measured against the public specifications and the
+report names the measurement for each one (GS variation-bank attenuation,
+GS rhythm-part drum kit, mid-song GM System On reset, GS reverb/chorus macros
+and multi-byte SysEx are E10/E12 scope; `gs-part-keyshift` is ignored by
+FluidSynth 2.4.1 as well and is scored against the GS spec). The CI lane is
+informational: it fails only when the harness itself breaks and uploads
+`ab-report.md` / `ab-report.json` as artifacts.
+
+**Previous: E9 — Same-note retrigger and weighted voice stealing**  
 A note-on for a key that is already sounding on the same channel now **releases**
 the old voice (it used to stack a new voice next to it, so 16 repeats of one key
 with CC64 sustain on left 16 voices); a voice of that key that was already in
