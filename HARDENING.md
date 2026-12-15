@@ -400,6 +400,58 @@ audio** (autocorrelation pitch of the onset, mid-glide and arrival windows:
 starts at key 55, rises monotonically, arrives within 0.6 semitone of key 72),
 with a negation proof that the same note without CC84 starts on its own key.
 
+## Same-note retrigger and voice stealing (E9)
+- **Same-note retrigger.** A note-on for a key that is already sounding on the
+  same channel (same preset, `playingKey` + `playingChannel`) now **releases**
+  the old voice with `tsf_voice_end` instead of letting a second voice start
+  next to it. A voice of that key that is already in its release phase is
+  dropped (`tsf_voice_kill`) to free its slot, so repeating one key leaves at
+  most one live and one releasing voice per key and channel (per region of a
+  layered preset). Before E9, 16 note-ons of one key with CC64 = 127 left 16
+  sounding voices; now 2.
+- **Weighted stealing.** When a note needs a voice, every slot is busy and
+  `tsf_set_max_voices` has set a limit, the engine scores every sounding voice
+  and kills the **lowest** score. The terms and their defaults are the ones
+  FluidSynth documents for `synth.overflow.*` (`doc/fluidsettings.xml`), where a
+  higher score means "more important, less likely to be killed":
+
+  | weight | default | added to a voice when |
+  |---|---|---|
+  | percussion | +4000 | its channel has the E5 drum flag (`tsf_channel_set_drum` / GM channel 10), never `channel == 9` |
+  | released | -2000 | it has already received a note-off (amp envelope in release) |
+  | sustained | -1000 | it is held by the sustain (CC64) or sostenuto (CC66) pedal |
+  | important | +5000 | its channel was marked with `tsf_channel_set_important` |
+  | volume | 500 | multiplied by the voice amplitude normalised to 0..1 (its gain without the global gain, times the amplitude-envelope level) |
+  | age | 1000 | divided by `1 + seconds active` (see below) |
+
+  `score = percussion + released + sustained + important + volume*amp +
+  age/(1 + ageSeconds)`. The age term is the documented weight divided by
+  `1 + seconds active` rather than the raw reciprocal: a voice started in the
+  same block as the note that overflowed would otherwise score millions and
+  out-rank the important-channel bonus, which would break "the melody on the
+  important channel survives a dense chord". It still falls monotonically with
+  age, so an old voice always scores below a new one (older = stolen first).
+  `tsf_set_overflow_weights(f, w)` sets all six; `tsf_set_overflow_weights(f,
+  TSF_NULL)` restores the defaults; `tsf_get_overflow_weights(f, w)` reads them
+  back. `tsf_channel_set_important(f, ch, on)` / `tsf_channel_is_important`
+  expose the important flag, which is app-owned state: it survives CC121 and
+  `tsf_reset_channels` (GM / GS / XG resets), like the E4 transpose and gain
+  layers. `tsf_get_voice_count(f)` returns the same value as
+  `tsf_active_voice_count(f)` and is the E9 name for it.
+- `tsf_set_compat(f, TSF_COMPAT_CLASSIC_VOICE_HANDLING)` restores the pre-E9
+  voice handling (same-key note-ons stack voices, old steal order).
+- `tests/retrigger.c` (42 checks, plain + SF3 lane + valgrind) pins the
+  prove-it-first pair (16 retriggers with sustain → 2 voices; max 8 voices with
+  an important-channel melody → the melody survives a 12-note chord), each
+  score term (a released voice is stolen before a sounding one, a
+  sustain-held voice before a held one, a percussion voice beats an older
+  melodic one), the important-bonus being what protects the melody, the flag
+  surviving a channel reset, the documented defaults, and the compat switch.
+- E9 does **not** change the default render: the baseline material has no
+  same-key retrigger and stays under the default (unlimited) voice count, so
+  the regression hashes are unchanged (`f47aab2025f11bf4` O2 /
+  `2b048a59a25847b3` O0 on aarch64-linux-gcc).
+
 ## Chorus and reverb
 - `ChorusEffectsSend` (generator 15) and `ReverbEffectsSend` (generator 16) are
   parsed, and `tsf_channel_set_reverb/set_chorus` plus CC91 / CC93 set per

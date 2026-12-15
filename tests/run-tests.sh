@@ -151,6 +151,11 @@ echo "[extra] portamento per MIDI (E7)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_portamento portamento.c -lm
 /tmp/tsf_portamento $SF2
 if san_ready /tmp/tsf_portamento_san portamento.c; then /tmp/tsf_portamento_san $SF2; fi
+
+echo "[extra] same-note retrigger and weighted voice stealing (E9)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_retrigger retrigger.c -lm
+/tmp/tsf_retrigger $SF2
+if san_ready /tmp/tsf_retrigger_san retrigger.c; then /tmp/tsf_retrigger_san $SF2; fi
 echo "[extra] lazy sample loading: bit-exact eager parity (memory + file mapping)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lazy lazy.c -lm
 /tmp/tsf_lazy $SF2
