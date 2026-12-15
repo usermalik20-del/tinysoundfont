@@ -479,6 +479,24 @@ with a negation proof that the same note without CC84 starts on its own key.
   compiled in), so any chunk that followed it was misread. `tests/data/tone.sf3`
   has an odd sized Ogg payload and covers this.
 
+## A/B parity harness (E1)
+`tools/ab/run_ab.py` is the first measured parity baseline: it compiles
+`tsfrender.c` against the current `tsf.h`, generates the Appendix-D corpus
+(`make_corpus.py`: synthetic bank-0 sine/saw + bank-8 attenuated preset +
+bank-128 drum kit, 16 MIDI files), renders every case with this engine and with
+an installed FluidSynth binary (dry + wet + per-channel solo), and scores
+conformance / channel balance / pitch & timing / timbre / wet effects
+(40/25/15/10/10 %). All expectations derive from the public specifications
+(SF2.04, MIDI 1.0 / RP-015, GS/XG) or from the engine's own reference render;
+FluidSynth is used only as an installed binary, never as source.
+Current baseline: 75 % (conformance 8/16). The failing checks are tracked
+engine gaps, not harness errors — the report prints the actual measurement
+for each. Known harness-side open item: the `portamento` check's glide
+detector predates E7 (E7's own suite verifies the glide from rendered audio);
+it needs a corpus/timing update, not an engine change. The CI lane
+("A/B parity vs FluidSynth (informational)") fails only on harness breakage
+and uploads the report as an artifact.
+
 ## Not claimed
 - No ASan/UBSan run happens on the local ARM64 emulator (libasan/libubsan cannot
   be linked and optimized builds SIGILL there); sanitizer evidence comes from CI.
