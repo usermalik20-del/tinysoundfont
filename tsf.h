@@ -1266,12 +1266,12 @@ static int tsf_mod_is_dynamic(const struct tsf_modulator* m)
 		/* index 0 without the CC flag means "no source at all" */
 		if (!(s & 0x0080) && (s & 0x7F) == 0) continue;
 		if (s & 0x0080) return 1; /* any MIDI continuous controller */
+		if (s & 0x8000) return 1; /* fork extension sources (channel/poly pressure, pitch wheel sens) */
 		switch (s & 0x7F)
 		{
 			case 10: /* pedal (sustain) */
 			case 86: /* pitch wheel */
 			case 164: /* highest key played */
-			case 168: case 169: case 170: /* channel/poly pressure, pitch wheel sens */
 				return 1;
 		}
 		if (tsf_mod_gc_to_cc(s & 0x7F) >= 0) return 1; /* a general-controller CC slot */
@@ -1309,7 +1309,7 @@ static void tsf_region_add_mod(struct tsf_region* region, tsf_u16 src, tsf_u16 d
  * note-on and channel code, adding them again here would apply them twice).
  * These follow the SF2.04 default modulator scheme (SF2.01 section 8.4 /
  * SF2.04 section 9.4). Destination generators are SF2.04 IDs (6 = vib LFO to
- * pitch, 8 = filter cutoff). Source 168 is the fork's channel-pressure
+ * pitch, 8 = filter cutoff). Source 0x8000|1 is the fork's channel-pressure
  * extension (SF2.04 has no channel-pressure source); it replaces the old
  * non-SF2 src 13, which now decodes to CC3. */
 #define TSF_MOD_GC_POS_UNI 0x0000u /* general controller, positive, unipolar */
@@ -1322,7 +1322,7 @@ static void tsf_region_add_default_mods(struct tsf_region* region)
 	 * Kept as the fork channel-pressure extension so channel pressure still
 	 * drives vibrato (the baseline and legacy behaviour); contributes 0 at
 	 * note-on when no pressure is applied. */
-	tsf_region_add_mod(region, (tsf_u16)(TSF_MOD_GC_POS_UNI | 168), TSF_MOD_DEST_VIBLFOTOPITCH, 50, 0, TSF_MOD_LINEAR, 0);
+	tsf_region_add_mod(region, (tsf_u16)(0x8000 | 1), TSF_MOD_DEST_VIBLFOTOPITCH, 50, 0, TSF_MOD_LINEAR, 0); /* channel pressure extension -> vib LFO pitch */
 	/* 8.4.4: mod wheel (CC1) to vibrato LFO pitch depth, amount 50 cents */
 	tsf_region_add_mod(region, (tsf_u16)(0x0080 | 1), TSF_MOD_DEST_VIBLFOTOPITCH, 50, 0, TSF_MOD_LINEAR, 0);
 #if TSF_DEFAULT_VELOCITY_TO_FILTER
@@ -1336,11 +1336,11 @@ static void tsf_region_add_default_mods(struct tsf_region* region)
 	 * skipped by the apply loop unless the compat flag is set. The 0x8000 bit in
 	 * transOper marks them so they never dedup against a real font modulator and
 	 * can be gated per instance; it is not a render transform bit. */
-	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 71), 9,  96, 0, TSF_MOD_LINEAR | 0x8000, 0);   /* CC71 -> resonance */
-	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 72), 35, 1200, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC72 -> release */
-	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 73), 31, 1200, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC73 -> attack */
-	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 74), 8, -2400, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC74 -> cutoff */
-	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 75), 33, 1200, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC75 -> decay */
+	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 0x0080 | 71), 9,  96, 0, TSF_MOD_LINEAR | 0x8000, 0);   /* CC71 -> resonance */
+	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 0x0080 | 72), 35, 1200, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC72 -> release */
+	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 0x0080 | 73), 31, 1200, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC73 -> attack */
+	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 0x0080 | 74), 8, -2400, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC74 -> cutoff */
+	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 0x0080 | 75), 33, 1200, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC75 -> decay */
 }
 
 static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int fontSampleCount)
@@ -2069,6 +2069,16 @@ static float tsf_mod_source_raw(tsf* f, struct tsf_voice* v, struct tsf_channel*
 	int cc;
 	(void)f;
 	*range = 128.0f;
+	if (src & 0x8000) /* fork extension sources (SF2.04 leaves them unused) */
+	{
+		switch (src & 0xFF)
+		{
+			case 1: return (c ? (float)c->chanPressure : 0.0f);                 /* channel pressure */
+			case 2: return (float)v->polyPressure;                              /* poly pressure */
+			case 3: return (c ? c->pitchRange * 100.0f : 200.0f);               /* pitch wheel sens, cents */
+		}
+		return 0.0f;
+	}
 	if (src & 0x0080) /* a MIDI continuous controller */
 	{
 		unsigned int ccn = src & 0x7F;
@@ -2105,12 +2115,6 @@ static float tsf_mod_source_raw(tsf* f, struct tsf_voice* v, struct tsf_channel*
 		case 163: return (float)r->delayModLFO;                      /* modulation LFO delay */
 		case 164: return (float)v->playingKey;                       /* highest key played */
 		case 167: return (float)r->attenuation;                      /* sustain volume */
-		/* fork extensions (SF2.04 leaves 168+ unused): channel/poly pressure
-		 * and pitch wheel sensitivity, kept for the synthetic GM defaults and
-		 * the legacy channel-pressure behaviour. */
-		case 168: return (c ? (float)c->chanPressure : 0.0f);
-		case 169: return (float)v->polyPressure;
-		case 170: return (c ? c->pitchRange * 100.0f : 200.0f); /* pitch wheel sensitivity cents */
 	}
 	return 0.0f;
 }
