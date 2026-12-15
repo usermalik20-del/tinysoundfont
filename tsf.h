@@ -857,8 +857,17 @@ struct tsf_voice
 	float modModLfoToVolume, modModLfoToVolumeDyn;
 	float modChorusSend, modReverbSend;
 	float modPan, modPanDyn;   /* SF2.04 dest 17: pan offset, -0.5..+0.5 added to region->pan */
-	float modFilterQ, modFilterQDyn;  /* SF2.04 dest 9: filter resonance in 0.1 dB steps */
-	float modVolEnvAttack, modVolEnvDecay, modVolEnvRelease; /* SF2.04 dest 31/33/35, timecents */
+	float modFilterQ, modFilterQDyn;  /* SF2.01 dest 9: filter resonance in 0.1 dB steps */
+	/* Note-on (static) modulator contributions in raw generator units, applied
+	 * to the per-voice envelope / LFO parameters at note-on (SF2.01 dest 21-40). */
+	float modLfoDelayMod, modLfoDelayVib;     /* 21/23, timecents */
+	float modLfoFreqMod, modLfoFreqVib;       /* 22/24, same units as the region freq (cents) */
+	float modModEnvDelay, modModEnvAttack, modModEnvHold, modModEnvDecay, modModEnvRelease; /* 25-30, timecents */
+	float modModEnvSustain;                   /* 29, 0.1% of attack peak */
+	float modModEnvKeyHold, modModEnvKeyDecay; /* 31/32, timecents per key */
+	float modVolEnvDelay, modVolEnvAttack, modVolEnvHold, modVolEnvDecay, modVolEnvRelease; /* 33/34/35/36/38, timecents */
+	float modVolEnvSustain;                   /* 37, cB attenuation */
+	float modVolEnvKeyHold, modVolEnvKeyDecay; /* 39/40, timecents per key */
 	unsigned char modVelocity;
 	unsigned char polyPressure; /* MIDI key pressure for this key (127 at note-on) */
 	int heldSostenuto;
@@ -1241,14 +1250,6 @@ static float tsf_mod_convex(float x) { return tsf_mod_concave(127.0f - x); }
  * controllers both as MIDI CC (0x80|cc) and as GC slots: 11-26=CC1-16,
  * 31-46=CC17-32, 54-85=CC33-64 and 87-150=CC65-128. The per-block offsets come
  * straight from the spec's enumerator assignment. */
-static int tsf_mod_gc_to_cc(unsigned int src)
-{
-	if (src >= 11 && src <= 26) return (int)(src - 10);
-	if (src >= 31 && src <= 46) return (int)(src - 14);
-	if (src >= 54 && src <= 85) return (int)(src - 21);
-	if (src >= 87 && src <= 150) return (int)(src - 22);
-	return -1;
-}
 
 /* Returns non-zero when the modulator has a source that can change while a
  * note is playing, which means it has to be re-evaluated every render block.
@@ -1256,6 +1257,12 @@ static int tsf_mod_gc_to_cc(unsigned int src)
  * 31-46 / 54-85 / 87-150), the sustain pedal (type 10 = CC64), pitch wheel
  * (86), highest key played (164), and the fork extensions for channel / poly
  * pressure and pitch wheel sensitivity (168-170). */
+/* Returns non-zero when the modulator has a source that can change while a
+ * note is playing, which means it has to be re-evaluated every render block.
+ * SF2.01 section 8.2.1 dynamic sources: MIDI CCs (the 0x0080 CC flag), poly
+ * pressure (10), channel pressure (13), pitch wheel (14) and pitch wheel
+ * sensitivity (16). Note-on velocity (2) and key number (3) are fixed at
+ * note-on, so they are static. */
 static int tsf_mod_is_dynamic(const struct tsf_modulator* m)
 {
 	unsigned int ops[2]; int k;
@@ -1266,15 +1273,14 @@ static int tsf_mod_is_dynamic(const struct tsf_modulator* m)
 		/* index 0 without the CC flag means "no source at all" */
 		if (!(s & 0x0080) && (s & 0x7F) == 0) continue;
 		if (s & 0x0080) return 1; /* any MIDI continuous controller */
-		if (s & 0x8000) return 1; /* fork extension sources (channel/poly pressure, pitch wheel sens) */
 		switch (s & 0x7F)
 		{
-			case 10: /* pedal (sustain) */
-			case 86: /* pitch wheel */
-			case 164: /* highest key played */
+			case 10: /* poly pressure */
+			case 13: /* channel pressure */
+			case 14: /* pitch wheel */
+			case 16: /* pitch wheel sensitivity */
 				return 1;
 		}
-		if (tsf_mod_gc_to_cc(s & 0x7F) >= 0) return 1; /* a general-controller CC slot */
 	}
 	return 0;
 }
@@ -1307,29 +1313,25 @@ static void tsf_region_add_mod(struct tsf_region* region, tsf_u16 src, tsf_u16 d
 /* The SF2.01 default modulators that this engine does not already implement
  * elsewhere (velocity/volume/expression/pan/pitch wheel are handled in the
  * note-on and channel code, adding them again here would apply them twice).
- * These follow the SF2.04 default modulator scheme (SF2.01 section 8.4 /
- * SF2.04 section 9.4). Destination generators are SF2.04 IDs (6 = vib LFO to
- * pitch, 8 = filter cutoff). Source 0x8000|1 is the fork's channel-pressure
- * extension (SF2.04 has no channel-pressure source); it replaces the old
- * non-SF2 src 13, which now decodes to CC3. */
-#define TSF_MOD_GC_POS_UNI 0x0000u /* general controller, positive, unipolar */
+ * Source and destination IDs are the SF2.01 section 8.2.1 / section 8.1 file
+ * encoding (the same bytes FluidSynth reads from pmod/imod records):
+ * 13 = channel pressure, 0x0080|1 = mod wheel (CC1), 2 = note-on velocity,
+ * 6 = vibLfoToPitch, 8 = initialFilterFc. */
 #define TSF_MOD_LINEAR     0x0000u
 #define TSF_MOD_DEST_VIBLFOTOPITCH 6
 #define TSF_MOD_DEST_FILTERFC      8
 static void tsf_region_add_default_mods(struct tsf_region* region)
 {
-	/* 8.4.3: channel pressure to vibrato LFO pitch depth, amount 50 cents.
-	 * Kept as the fork channel-pressure extension so channel pressure still
-	 * drives vibrato (the baseline and legacy behaviour); contributes 0 at
-	 * note-on when no pressure is applied. */
-	tsf_region_add_mod(region, (tsf_u16)(0x8000 | 1), TSF_MOD_DEST_VIBLFOTOPITCH, 50, 0, TSF_MOD_LINEAR, 0); /* channel pressure extension -> vib LFO pitch */
+	/* 8.4.3: channel pressure (SF2.01 source 13) to vibrato LFO pitch depth,
+	 * amount 50 cents. Contributes 0 at note-on when no pressure is applied. */
+	tsf_region_add_mod(region, 13, TSF_MOD_DEST_VIBLFOTOPITCH, 50, 0, TSF_MOD_LINEAR, 0); /* channel pressure -> vib LFO pitch */
 	/* 8.4.4: mod wheel (CC1) to vibrato LFO pitch depth, amount 50 cents */
 	tsf_region_add_mod(region, (tsf_u16)(0x0080 | 1), TSF_MOD_DEST_VIBLFOTOPITCH, 50, 0, TSF_MOD_LINEAR, 0);
 #if TSF_DEFAULT_VELOCITY_TO_FILTER
 	/* 8.4.2: velocity to initial filter cutoff. Disabled by default because the
 	 * specification's version is inconsistent and most synths (including
 	 * FluidSynth) neutralize it. */
-	tsf_region_add_mod(region, (tsf_u16)(TSF_MOD_GC_POS_UNI | 1), TSF_MOD_DEST_FILTERFC, -2400, 0, TSF_MOD_LINEAR, 0);
+	tsf_region_add_mod(region, 2, TSF_MOD_DEST_FILTERFC, -2400, 0, TSF_MOD_LINEAR, 0); /* velocity (SF2.01 source 2) -> filter cutoff */
 #endif
 	/* The GM2 sound-controller defaults (CC71-75) are evaluated virtually in
 	 * tsf_voice_apply_modulators when TSF_COMPAT_GM2_SOUND_CONTROLLERS is set;
@@ -2059,56 +2061,25 @@ static struct tsf_channel* tsf_voice_mod_channel(tsf* f, struct tsf_voice* v)
  * the life of the voice. */
 static float tsf_mod_source_raw(tsf* f, struct tsf_voice* v, struct tsf_channel* c, unsigned int src, float* range)
 {
-	struct tsf_region* r = v->region;
-	int cc;
 	(void)f;
+	/* SF2.01 section 8.2.1: the 7-bit index selects the source, bit 7 (0x0080)
+	 * selects the MIDI CC palette. All other values are reserved; the spec says
+	 * to ignore the whole modulator, which here amounts to contributing zero. */
 	*range = 128.0f;
-	if (src & 0x8000) /* fork extension sources (SF2.04 leaves them unused) */
-	{
-		switch (src & 0xFF)
-		{
-			case 1: return (c ? (float)c->chanPressure : 0.0f);                 /* channel pressure */
-			case 2: return (float)v->polyPressure;                              /* poly pressure */
-			case 3: return (c ? c->pitchRange * 100.0f : 200.0f);               /* pitch wheel sens, cents */
-		}
-		return 0.0f;
-	}
 	if (src & 0x0080) /* a MIDI continuous controller */
 	{
 		unsigned int ccn = src & 0x7F;
 		return (c ? (float)c->cc[ccn] : 0.0f);
 	}
-	if ((cc = tsf_mod_gc_to_cc(src & 0x7F)) >= 0) /* a GC CC slot */
-		return (c ? (float)c->cc[cc] : 0.0f);
 	switch (src & 0x7F)
 	{
-		case 0:  return *range;  /* no controller (key range) = full range */
-		case 1:  return (float)v->modVelocity;                       /* velocity (note-on) */
-		case 2:  return (float)v->playingKey;                        /* keynumber (note-on) */
-		case 3:  return (float)r->modenv.attack;                     /* attack (EG1) note-on */
-		case 4:  return (float)r->attenuation;                       /* velocity sensitivity (amp) */
-		case 5:  return (float)(r->hivel > v->modVelocity ? r->hivel - v->modVelocity : 0); /* keynum range hi velocity */
-		case 6:  return (float)(v->modVelocity > r->lovel ? v->modVelocity - r->lovel : 0); /* keynum range lo velocity */
-		case 7:  return (float)r->modenv.sustain;                    /* sustain (EG2) note-on */
-		case 8:  return (float)r->hivel;                             /* hi velocity sensitivity */
-		case 9:  return (float)r->lovel;                             /* lo velocity sensitivity */
-		case 10: return (c ? (float)c->cc[64] : 0.0f);               /* pedal (sustain, CC64) */
-		case 27: return (float)(v->playingKey - r->pitch_keycenter); /* key offset */
-		case 28: return (float)r->pitch_keycenter;                   /* center key */
-		case 29: return (float)(r->hikey > r->lokey ? r->hikey - r->lokey : 0); /* center key range */
-		case 30: return (float)r->tune;                              /* initial detune in cents */
-		case 48: case 49: return (float)v->modVelocity;              /* velocity sensitivity */
-		case 50: case 51: return (float)v->playingKey;               /* key sensitivity */
-		case 52: case 53: return 0.0f;                               /* reserved sensitivities */
-		case 86: *range = 16384.0f; return (c ? (float)c->pitchWheel : 8192.0f); /* pitch wheel */
-		case 151: return (float)r->chorusSend;                       /* chorus send level */
-		case 152: return (float)r->reverbSend;                       /* reverb send level */
-		case 160: return (float)r->freqModLFO;                       /* modulation LFO rate */
-		case 161: return (float)r->freqVibLFO;                       /* vibrato LFO rate */
-		case 162: return (float)r->delayVibLFO;                      /* vibrato LFO delay */
-		case 163: return (float)r->delayModLFO;                      /* modulation LFO delay */
-		case 164: return (float)v->playingKey;                       /* highest key played */
-		case 167: return (float)r->attenuation;                      /* sustain volume */
+		case 0:  return *range;                                                      /* no controller: value 1 */
+		case 2:  return (float)v->modVelocity;                                       /* note-on velocity */
+		case 3:  return (float)v->playingKey;                                        /* note-on key number */
+		case 10: return (float)v->polyPressure;                                      /* poly pressure */
+		case 13: return (c ? (float)c->chanPressure : 0.0f);                         /* channel pressure */
+		case 14: *range = 16384.0f; return (c ? (float)c->pitchWheel : 8192.0f);     /* pitch wheel */
+		case 16: return (c ? c->pitchRange * 100.0f : 200.0f);                       /* pitch wheel sensitivity, cents */
 	}
 	return 0.0f;
 }
@@ -2162,9 +2133,9 @@ static int tsf_voice_apply_one_mod(tsf* f, struct tsf_voice* v, struct tsf_chann
 		v->hasDynamicMod |= 8;
 		switch (m->destOper)
 		{
-			case  2: case  5: case  6: case 48: case 49: v->hasDynamicMod |= 2; break; /* pitch */
+			case  5: case  6: case 51: case 52: v->hasDynamicMod |= 2; break; /* pitch */
 			case  8: case  9: case 10: case 11:           v->hasDynamicMod |= 1; break; /* filter */
-			case 13: case 45:                             v->hasDynamicMod |= 4; break; /* gain */
+			case 13: case 48:                             v->hasDynamicMod |= 4; break; /* gain */
 			case 17: v->hasDynamicMod |= 16; break; /* pan */
 			default: break;
 		}
@@ -2174,7 +2145,6 @@ static int tsf_voice_apply_one_mod(tsf* f, struct tsf_voice* v, struct tsf_chann
 	value = tsf_mod_value(m, f, v, c);
 	switch (m->destOper)
 	{
-		case  2: if (dyn) v->modPitchCentsDyn += value; else v->modPitchCents += value; break; /* pitch, cents */
 		case  5: if (dyn) v->modModLfoToPitchDyn += value; else v->modModLfoToPitch += value; break; /* mod LFO to pitch */
 		case  6: if (dyn) v->modVibLfoToPitchDyn += value; else v->modVibLfoToPitch += value; break; /* vib LFO to pitch */
 		case  7: if (!dyn) v->modPitchCents += value; break; /* mod envelope to pitch (static offset) */
@@ -2186,12 +2156,36 @@ static int tsf_voice_apply_one_mod(tsf* f, struct tsf_voice* v, struct tsf_chann
 		case 15: v->modChorusSend += value * 0.001f; if (v->modChorusSend < 0.0f) v->modChorusSend = 0.0f; else if (v->modChorusSend > 1.0f) v->modChorusSend = 1.0f; break;
 		case 16: v->modReverbSend += value * 0.001f; if (v->modReverbSend < 0.0f) v->modReverbSend = 0.0f; else if (v->modReverbSend > 1.0f) v->modReverbSend = 1.0f; break;
 		case 17: if (dyn) v->modPanDyn += value * 0.001f; else v->modPan += value * 0.001f; break; /* pan, -500..500 */
-		case 45: if (dyn) v->modAttenuationDBDyn += value * 0.01f; else v->modAttenuationDB += value * 0.01f; break; /* attenuation, 0.01 dB */
-		case 48: if (!dyn) v->modPitchCents += value * 100.0f; break; /* coarse tune (SF2.04) */
-		case 49: if (!dyn) v->modPitchCents += value; break;          /* fine tune (SF2.04) */
-		case 31: if (!dyn) v->modVolEnvAttack += value; break;   /* vol env attack, timecents */
-		case 33: if (!dyn) v->modVolEnvDecay += value; break;    /* vol env decay, timecents */
-		case 35: if (!dyn) v->modVolEnvRelease += value; break;  /* vol env release, timecents */
+		case 48: if (dyn) v->modAttenuationDBDyn += value * 0.01f; else v->modAttenuationDB += value * 0.01f; break; /* attenuation, 0.01 dB */
+		case 51: if (dyn) v->modPitchCentsDyn += value * 100.0f; else v->modPitchCents += value * 100.0f; break; /* coarse tune, semitones */
+		case 52: if (dyn) v->modPitchCentsDyn += value; else v->modPitchCents += value; break;                   /* fine tune, cents */
+		/* LFO delay + frequency (SF2.01 gen 21-24): note-on static, applied to the
+		 * per-voice LFO setup (delay in timecents, freq in cents). */
+		case 21: if (!dyn) v->modLfoDelayMod += value; break;
+		case 22: if (!dyn) v->modLfoFreqMod += value; break;
+		case 23: if (!dyn) v->modLfoDelayVib += value; break;
+		case 24: if (!dyn) v->modLfoFreqVib += value; break;
+		/* Modulation envelope (gen 25-32): note-on static.
+		 * Times in timecents, sustain in 0.1% of the attack peak, 31/32 in
+		 * timecents per key. */
+		case 25: if (!dyn) v->modModEnvDelay += value; break;
+		case 26: if (!dyn) v->modModEnvAttack += value; break;
+		case 27: if (!dyn) v->modModEnvHold += value; break;
+		case 28: if (!dyn) v->modModEnvDecay += value; break;
+		case 29: if (!dyn) v->modModEnvSustain += value; break;
+		case 30: if (!dyn) v->modModEnvRelease += value; break;
+		case 31: if (!dyn) v->modModEnvKeyHold += value; break;
+		case 32: if (!dyn) v->modModEnvKeyDecay += value; break;
+		/* Volume envelope (gen 33-40): note-on static. Times in timecents,
+		 * 37 in cB attenuation, 39/40 in timecents per key. */
+		case 33: if (!dyn) v->modVolEnvDelay += value; break;
+		case 34: if (!dyn) v->modVolEnvAttack += value; break;
+		case 35: if (!dyn) v->modVolEnvHold += value; break;
+		case 36: if (!dyn) v->modVolEnvDecay += value; break;
+		case 37: if (!dyn) v->modVolEnvSustain += value; break;
+		case 38: if (!dyn) v->modVolEnvRelease += value; break;
+		case 39: if (!dyn) v->modVolEnvKeyHold += value; break;
+		case 40: if (!dyn) v->modVolEnvKeyDecay += value; break;
 		default: break; /* unsupported destination */
 	}
 	return 0;
@@ -2216,7 +2210,11 @@ static void tsf_voice_apply_modulators(tsf* f, struct tsf_voice* v, int dynamicO
 		v->modPitchCents = v->modPitchCentsDyn = v->modFilterFc = v->modAttenuationDB = 0.0f;
 		v->modVibLfoToPitch = v->modModLfoToPitch = v->modModLfoToFilterFc = v->modModLfoToVolume = 0.0f;
 		v->modPan = v->modPanDyn = v->modFilterQ = v->modFilterQDyn = 0.0f;
-		v->modVolEnvAttack = v->modVolEnvDecay = v->modVolEnvRelease = 0.0f;
+		v->modLfoDelayMod = v->modLfoDelayVib = v->modLfoFreqMod = v->modLfoFreqVib = 0.0f;
+		v->modModEnvDelay = v->modModEnvAttack = v->modModEnvHold = v->modModEnvDecay = v->modModEnvRelease = 0.0f;
+		v->modModEnvSustain = v->modModEnvKeyHold = v->modModEnvKeyDecay = 0.0f;
+		v->modVolEnvDelay = v->modVolEnvAttack = v->modVolEnvHold = v->modVolEnvDecay = v->modVolEnvRelease = 0.0f;
+		v->modVolEnvSustain = v->modVolEnvKeyHold = v->modVolEnvKeyDecay = 0.0f;
 		v->modChorusSend = region->chorusSend * 0.001f;
 		v->modReverbSend = region->reverbSend * 0.001f;
 		v->hasDynamicMod = 0;
@@ -2231,11 +2229,11 @@ static void tsf_voice_apply_modulators(tsf* f, struct tsf_voice* v, int dynamicO
 		 * all bipolar around 64. Evaluated virtually so they never occupy a
 		 * modulator slot. */
 		static const struct tsf_modulator gm2[] = {
-			{ 0x0200 | 0x0080 | 71, 9, 96, 0, TSF_MOD_LINEAR },
-			{ 0x0200 | 0x0080 | 72, 35, 1200, 0, TSF_MOD_LINEAR },
-			{ 0x0200 | 0x0080 | 73, 31, 1200, 0, TSF_MOD_LINEAR },
-			{ 0x0200 | 0x0080 | 74, 8, -2400, 0, TSF_MOD_LINEAR },
-			{ 0x0200 | 0x0080 | 75, 33, 1200, 0, TSF_MOD_LINEAR },
+			{ 0x0200 | 0x0080 | 71, 9, 96, 0, TSF_MOD_LINEAR },    /* CC71 -> initialFilterQ */
+			{ 0x0200 | 0x0080 | 72, 38, 1200, 0, TSF_MOD_LINEAR }, /* CC72 -> releaseVolEnv */
+			{ 0x0200 | 0x0080 | 73, 34, 1200, 0, TSF_MOD_LINEAR }, /* CC73 -> attackVolEnv */
+			{ 0x0200 | 0x0080 | 74, 8, -2400, 0, TSF_MOD_LINEAR }, /* CC74 -> initialFilterFc */
+			{ 0x0200 | 0x0080 | 75, 36, 1200, 0, TSF_MOD_LINEAR }, /* CC75 -> decayVolEnv */
 		};
 		for (i = 0; i < (int)(sizeof(gm2) / sizeof(gm2[0])); i++)
 			tsf_voice_apply_one_mod(f, v, c, &gm2[i], dynamicOnly);
@@ -3259,18 +3257,33 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		voice->loopStart = (doLoop ? region->loop_start : 0);
 		voice->loopEnd = (doLoop ? region->loop_end : 0);
 
-		// Setup envelopes.
-		if (voice->modVolEnvAttack || voice->modVolEnvDecay || voice->modVolEnvRelease)
+		// Setup envelopes, applying the note-on modulator contributions
+		// (SF2.01 dest 25-40): additive in the envelope's own units. The
+		// region values are already in seconds (envtosecs) except hold/decay
+		// when the region carries keynumTo times, so convert the modulator's
+		// timecents the same way (tsf_timecents2Secsf, -11950 pinned to 0).
 		{
 			struct tsf_envelope aenv = region->ampenv;
-			aenv.attack += voice->modVolEnvAttack;
-			aenv.decay += voice->modVolEnvDecay;
-			aenv.release += voice->modVolEnvRelease;
+			struct tsf_envelope menv = region->modenv;
+			if (voice->modVolEnvDelay)   aenv.delay   += (voice->modVolEnvDelay   < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modVolEnvDelay));
+			if (voice->modVolEnvAttack)  aenv.attack  += (voice->modVolEnvAttack  < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modVolEnvAttack));
+			if (voice->modVolEnvHold)    aenv.hold    += (region->ampenv.keynumToHold  ? voice->modVolEnvHold  : (voice->modVolEnvHold  < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modVolEnvHold)));
+			if (voice->modVolEnvDecay)   aenv.decay   += (region->ampenv.keynumToDecay ? voice->modVolEnvDecay : (voice->modVolEnvDecay < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modVolEnvDecay)));
+			if (voice->modVolEnvRelease) aenv.release += (voice->modVolEnvRelease < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modVolEnvRelease));
+			if (voice->modVolEnvKeyHold)  aenv.keynumToHold  += voice->modVolEnvKeyHold;
+			if (voice->modVolEnvKeyDecay) aenv.keynumToDecay += voice->modVolEnvKeyDecay;
+			if (voice->modVolEnvSustain)  aenv.sustain *= tsf_decibelsToGain(-voice->modVolEnvSustain / 10.0f);
+			if (voice->modModEnvDelay)    menv.delay   += (voice->modModEnvDelay   < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modModEnvDelay));
+			if (voice->modModEnvAttack)   menv.attack  += (voice->modModEnvAttack  < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modModEnvAttack));
+			if (voice->modModEnvHold)     menv.hold    += (region->modenv.keynumToHold  ? voice->modModEnvHold  : (voice->modModEnvHold  < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modModEnvHold)));
+			if (voice->modModEnvDecay)    menv.decay   += (region->modenv.keynumToDecay ? voice->modModEnvDecay : (voice->modModEnvDecay < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modModEnvDecay)));
+			if (voice->modModEnvRelease)  menv.release += (voice->modModEnvRelease < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modModEnvRelease));
+			if (voice->modModEnvKeyHold)  menv.keynumToHold  += voice->modModEnvKeyHold;
+			if (voice->modModEnvKeyDecay) menv.keynumToDecay += voice->modModEnvKeyDecay;
+			if (voice->modModEnvSustain)  { menv.sustain -= voice->modModEnvSustain / 1000.0f; if (menv.sustain < 0.0f) menv.sustain = 0.0f; else if (menv.sustain > 1.0f) menv.sustain = 1.0f; }
 			tsf_voice_envelope_setup(&voice->ampenv, &aenv, key, midiVelocity, TSF_TRUE, f->outSampleRate);
+			tsf_voice_envelope_setup(&voice->modenv, &menv, key, midiVelocity, TSF_FALSE, f->outSampleRate);
 		}
-		else
-			tsf_voice_envelope_setup(&voice->ampenv, &region->ampenv, key, midiVelocity, TSF_TRUE, f->outSampleRate);
-		tsf_voice_envelope_setup(&voice->modenv, &region->modenv, key, midiVelocity, TSF_FALSE, f->outSampleRate);
 
 		// Setup lowpass filter.
 		lowpassFc = (region->initialFilterFc + voice->modFilterFc <= 13500 ? tsf_cents2Hertz((float)(region->initialFilterFc + voice->modFilterFc)) : 1.0f);
@@ -3286,9 +3299,18 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 			tsf_voice_lowpass_setup(&voice->lowpass, lowpassFc);
 		}
 
-		// Setup LFO filters.
-		tsf_voice_lfo_setup(&voice->modlfo, region->delayModLFO, region->freqModLFO, f->outSampleRate);
-		tsf_voice_lfo_setup(&voice->viblfo, region->delayVibLFO, region->freqVibLFO, f->outSampleRate);
+		// Setup LFO filters, applying the note-on modulator contributions
+		// (SF2.01 dest 21-24): delay in timecents, freq in cents.
+		{
+			float dm = region->delayModLFO, dv = region->delayVibLFO;
+			int fm = region->freqModLFO, fv = region->freqVibLFO;
+			if (voice->modLfoDelayMod) { dm += (voice->modLfoDelayMod < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modLfoDelayMod)); }
+			if (voice->modLfoDelayVib) { dv += (voice->modLfoDelayVib < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modLfoDelayVib)); }
+			fm += (int)voice->modLfoFreqMod;
+			fv += (int)voice->modLfoFreqVib;
+			tsf_voice_lfo_setup(&voice->modlfo, dm, fm, f->outSampleRate);
+			tsf_voice_lfo_setup(&voice->viblfo, dv, fv, f->outSampleRate);
+		}
 	}
 	return 1;
 }

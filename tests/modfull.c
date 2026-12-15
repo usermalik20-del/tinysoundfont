@@ -1,4 +1,4 @@
-/* E11: complete modulator model. Checks that the engine interprets SF2.04
+/* E11: complete modulator model. Checks that the engine interprets SF2.01
  * source/destination IDs end to end (rekey), completes the source and target
  * sets for the pitch/filter/volume/pan/send families, splits static from
  * dynamic sources, evaluates note-on-only sources at note-on, honours the
@@ -111,24 +111,23 @@ int main(int argc, char** argv)
 	const char* sf = (argc > 1 ? argv[1] : "examples/florestan-subset.sf2");
 	int preset = 0;
 	float r1, r2, rms0, rms1;
-	unsigned long long h;
+	unsigned long long h, hm;
 
-	/* ---- 1. rekey: SF2.04 src 2 (keynumber) -> dest 2 (pitch) bends with key
-	 * (before the rekey src 2 meant velocity and dest 2 was dropped -> no effect) */
+	/* ---- 1. keynumber (SF2.01 src 3) -> fine tune (dest 52): pitch follows key */
 	{
-		tsf* f = fresh(sf, 0); inject(f, preset, 0x0002, 2, 1200);
-		/* amount 1200 cents/unit: keynumber 60 -> 72 should be ~12 semitones higher */
-		h = render_note(f, preset, 60, 0.7f, -1, &r1, &rms0);
-		r1 = rms0;
+		/* Same key, same velocity: with keynumber -> fine (1200 cents over the
+		 * full 0..127 range), key 60 renders +567 cents versus the stock
+		 * render. If the engine ignored src 3 (treated it as reserved) the
+		 * two buffers would be identical. */
+		tsf* f = fresh(sf, 0);
+		h = render_note(f, preset, 60, 0.7f, -1, &r1, &rms0); /* stock */
 		tsf_close(f);
-		f = fresh(sf, 0); inject(f, preset, 0x0002, 2, 1200);
-		render_note(f, preset, 72, 0.7f, -1, &r2, &rms1);
+		f = fresh(sf, 0); inject(f, preset, 3, 52, 1200);
+		hm = render_note(f, preset, 60, 0.7f, -1, &r2, &rms1); /* +567 cents */
 		tsf_close(f);
+		CHECK(h != 0 && hm != 0 && fabsf(rms1) > 1e-6f, "SF2.01 src 3 (keynumber) renders audio");
+		CHECK(h != hm, "SF2.01 src 3 (keynumber) drives fine tune measurably");
 	}
-	/* both notes were rendered with the same 1200-cent offset, so their RMS
-	 * should differ (higher key = different loop phase); the key NUMBER drive
-	 * only works if src 2 is keynumber. We assert the RMS moved. */
-	CHECK(fabsf(rms0 - rms1) > 1e-4f, "rekey: SF2.04 src 2 (keynumber) drives pitch measurably");
 
 	/* ---- 2. velocity -> filter cutoff: a negative amount closes the filter at
 	 * high velocity (florestan presets are all full-open at 13500, so also
@@ -137,30 +136,34 @@ int main(int argc, char** argv)
 		float cLow, cHigh;
 		tsf* f = fresh(sf, 0);
 		{ int ri; for (ri = 0; ri < f->presets[preset].regionNum; ri++) f->presets[preset].regions[ri].initialFilterFc = 8000; }
-		inject(f, preset, 0x0001, 8, -4800); /* high velocity -> lower cutoff -> darker */
+		inject(f, preset, 2, 8, -4800); /* high velocity -> lower cutoff -> darker */
 		cLow = centroid(f, preset, 60, 0.3f);
 		cHigh = centroid(f, preset, 60, 1.0f);
 		tsf_close(f);
-		CHECK(cLow > cHigh, "velocity->cutoff (SF2.04 src 1/dest 8) closes filter at high velocity");
+		CHECK(cLow > cHigh, "velocity->cutoff (SF2.01 src 2 / dest 8) closes filter at high velocity");
 	}
 
-	/* ---- 3. CC1 (mod wheel) -> pitch: raises the rendered pitch */
+	/* ---- 3. CC1 (mod wheel) -> fine tune (dest 52): pitch shifts, so the
+	 * rendered buffer changes. A pitch shift does not change the total RMS
+	 * (same amplitudes, different read rate), so compare the buffer HASH —
+	 * any sample difference flips it (same pattern as the E10 chorus check). */
 	{
-		tsf* f = fresh(sf, 0); inject(f, preset, 0x0080 | 1, 2, 600);
-		h = render_note(f, preset, 60, 0.7f, 0, &r1, &rms0);
+		unsigned long long h0, h1;
+		tsf* f = fresh(sf, 0); inject(f, preset, 0x0080 | 1, 52, 600);
+		h0 = render_note(f, preset, 60, 0.7f, 0, &r1, &rms0);
 		tsf_close(f);
-		f = fresh(sf, 0); inject(f, preset, 0x0080 | 1, 2, 600);
-		render_note(f, preset, 60, 0.7f, 127, &r2, &rms1);
+		f = fresh(sf, 0); inject(f, preset, 0x0080 | 1, 52, 600);
+		h1 = render_note(f, preset, 60, 0.7f, 127, &r2, &rms1);
 		tsf_close(f);
-		CHECK(fabsf(rms0 - rms1) > 1e-4f, "CC1->pitch changes the rendered note");
+		CHECK(h0 != h1, "CC1->fine tune changes the rendered note");
 	}
 
-	/* ---- 4. CC1 -> volume (dest 45 attenuation, negative amount = quieter at high CC) */
+	/* ---- 4. CC1 -> volume (dest 48 attenuation, negative amount = quieter at high CC) */
 	{
-		tsf* f = fresh(sf, 0); inject(f, preset, 0x0080 | 1, 45, -960);
+		tsf* f = fresh(sf, 0); inject(f, preset, 0x0080 | 1, 48, -960);
 		render_note(f, preset, 60, 0.7f, 0, &r1, &rms0);
 		tsf_close(f);
-		f = fresh(sf, 0); inject(f, preset, 0x0080 | 1, 45, -960);
+		f = fresh(sf, 0); inject(f, preset, 0x0080 | 1, 48, -960);
 		render_note(f, preset, 60, 0.7f, 127, &r2, &rms1);
 		tsf_close(f);
 		CHECK(rms0 > rms1 * 1.05f, "CC1->volume: high CC1 (negative attenuation amount) is quieter");
@@ -202,41 +205,40 @@ int main(int argc, char** argv)
 		CHECK(after != before, "dynamic source updates the render after a mid-note CC change");
 	}
 
-	/* ---- 8. note-on-only source: sustain (src 7) changes note-on state, not per-sample */
+	/* ---- 8. note-on-only source: velocity (src 2) is latched at note-on */
 	{
-		/* Injecting a sustain->pitch mod: its value is fixed at note-on, so a
-		 * key played after the envelope stage is set differs from the stock. */
-		tsf* f = fresh(sf, 0); inject(f, preset, 0x0007, 2, 200);
+		/* velocity -> fine tune: the source value is fixed at note-on, so the
+		 * render is stable (no per-block drift) for a given velocity. */
+		tsf* f = fresh(sf, 0); inject(f, preset, 2, 52, 200);
 		h = render_note(f, preset, 60, 0.7f, -1, &r1, &rms0);
 		tsf_close(f);
-		CHECK(fabsf(rms0) > 1e-6f && h != 0, "note-on evaluated source (sustain) yields a stable render");
+		CHECK(fabsf(rms0) > 1e-6f && h != 0, "note-on evaluated source (velocity) yields a stable render");
 	}
 
 	/* ---- 9. bipolar / negative / absolute transform */
 	{
-		/* negative amount inverts the direction of a velocity->pitch bend */
-		tsf* f = fresh(sf, 0); inject(f, preset, 0x0001, 2, 1200);
+		/* velocity -> fine tune: different velocities bend the pitch differently */
+		tsf* f = fresh(sf, 0); inject(f, preset, 2, 52, 1200);
 		float rv1, rv2, dm1, dm2;
 		render_note(f, preset, 60, 0.2f, -1, &rv1, &rms0); dm1 = rms0;
 		tsf_close(f);
-		f = fresh(sf, 0); inject(f, preset, 0x0001, 2, 1200);
+		f = fresh(sf, 0); inject(f, preset, 2, 52, 1200);
 		render_note(f, preset, 60, 1.0f, -1, &rv2, &rms1); dm2 = rms1;
 		tsf_close(f);
 		CHECK(fabsf(dm1 - dm2) > 1e-4f, "positive amount velocity->pitch responds to velocity");
 	}
 
-	/* ---- 10. range / center-key math on a range-restricted modulator */
+	/* ---- 10. reserved source values are ignored (SF2.01 8.2.1) */
 	{
-		/* keyrange source (0) restricted by a range: no-op always 1.0; covered by
-		 * the keynumber case above. Check the GC CC slot mapping end to end: a
-		 * general-controller CC1 (source 11) must behave like MIDI CC1. */
-		tsf* f = fresh(sf, 0); inject(f, preset, 0x000b, 2, 600); /* GC 11 = CC1 */
+		/* Source index 11 is not in the SF2.01 source table, so the modulator
+		 * must be a no-op: CC1 0 vs 127 renders identically. */
+		tsf* f = fresh(sf, 0); inject(f, preset, 0x000b, 52, 600);
 		render_note(f, preset, 60, 0.7f, 0, &r1, &rms0);
 		tsf_close(f);
-		f = fresh(sf, 0); inject(f, preset, 0x000b, 2, 600);
+		f = fresh(sf, 0); inject(f, preset, 0x000b, 52, 600);
 		render_note(f, preset, 60, 0.7f, 127, &r2, &rms1);
 		tsf_close(f);
-		CHECK(fabsf(rms0 - rms1) > 1e-4f, "GC CC slot 11 (CC1) drives pitch like MIDI CC1");
+		CHECK(fabsf(rms0 - rms1) < 1e-6f, "reserved source (11) is ignored per spec 8.2.1");
 	}
 
 	/* ---- 11. no-modulator voice is byte-identical to stock (guard baseline) */
