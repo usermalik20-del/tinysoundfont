@@ -96,6 +96,10 @@ echo "[ 7/10] modulators: file records, SF2 defaults, mod wheel and channel pres
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_mod mod.c -lm
 /tmp/tsf_mod $SF2
 
+echo "[ 7b] modfull: SF2.04 rekey, complete sources/targets, GM2 flag"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_modfull modfull.c -lm
+/tmp/tsf_modfull $SF2
+
 echo "[ 8/10] effects: chorus / reverb stage, sends and CC91 / CC93"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_fx fx.c -lm
 /tmp/tsf_fx $SF2
