@@ -374,22 +374,38 @@ int main(int argc, char** argv)
 			"XG reverb type 00 (Hall) vs 03 (Plate): different wet tails");
 	}
 
-	/* --- tsf_lock_effects --- */
+	/* --- tsf_lock_effects ---
+	 * Restore GS mode first: the XG block above left bankMode = XG, and the
+	 * GS DT1 handler ignores all macros unless the mode is GS.
+	 *
+	 * Asserted on the stage STATE (the macro writes the presets directly
+	 * into the stage, and the test links the implementation), which is
+	 * platform-independent. An audio-identity comparison of two separate
+	 * renders is NOT used: under i386/x87 the deep reverb tail differs at
+	 * the last ulp between render passes, so only state (plus the
+	 * audibility of a preset change) is asserted here. The first check
+	 * (send 1 IS applied) negation-proofs the rest: with GS mode active and
+	 * the macro path proven live, only the lock itself can make send 5 a
+	 * no-op, and only the unlock can make send 2 apply again. */
 	{
-		double locked, after;
-		send_gs(f, 0x01, 0x3F, 1);
-		locked = case_energy(f, 1, 0, 0, 1, 127);
+		/* GS reverb values are 1-based: 01-06 = gs_reverb_presets[0..5]. */
+		tsf_set_bank_mode(f, TSF_BANK_GS);
+		send_gs(f, 0x01, 0x3F, 1); /* Room 1 */
+		CHECK(f->effects->reverbRoomsize == gs_reverb_presets[0].roomsize,
+			"40 01 3F: preset written into the stage");
+		CHECK(case_energy(f, 1, 0, 0, 1, 127) > 0.0,
+			"preset change produces a wet tail");
 		tsf_lock_effects(f, 1);
-		send_gs(f, 0x01, 0x3F, 5); /* must be ignored while locked */
-		after = case_energy(f, 1, 0, 0, 1, 127);
-		CHECK(after == locked, "locked stage: 40 01 3F is a no-op");
-		tsf_set_reverb_preset(f, 4); /* direct API still works */
-		after = case_energy(f, 1, 0, 0, 1, 127);
-		CHECK(after != locked, "locked stage: tsf_set_reverb_preset still works");
+		send_gs(f, 0x01, 0x3F, 5); /* Hall 2 — must be ignored while locked */
+		CHECK(f->effects->reverbRoomsize == gs_reverb_presets[0].roomsize,
+			"locked stage: 40 01 3F is a no-op");
+		tsf_set_reverb_preset(f, 4); /* the direct API is not gated */
+		CHECK(f->effects->reverbRoomsize == gs_reverb_presets[4].roomsize,
+			"locked stage: tsf_set_reverb_preset still works");
 		tsf_lock_effects(f, 0);
-		send_gs(f, 0x01, 0x3F, 2);
-		after = case_energy(f, 1, 0, 0, 1, 127);
-		CHECK(after != locked, "unlocked stage: 40 01 3F works again");
+		send_gs(f, 0x01, 0x3F, 2); /* Room 2 — works again */
+		CHECK(f->effects->reverbRoomsize == gs_reverb_presets[1].roomsize,
+			"unlocked stage: 40 01 3F works again");
 	}
 
 	/* --- Freeverb sanity: finite and decaying --- */

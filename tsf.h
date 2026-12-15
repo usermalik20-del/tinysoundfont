@@ -2244,9 +2244,12 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 						f->effects->reverbBusL[idx] += val * gainLeft * v->modReverbSend;
 						f->effects->reverbBusR[idx] += val * gainRight * v->modReverbSend;
 					}
-					/* Pin FMA: adjacent effect-bus stores change codegen; the
-					 * mul+add fallback drifts 1 ulp vs the pre-E10 baseline.
-					 * Effects-off audio must stay bit-identical. */
+					/* Pin FMA contraction: the adjacent effect-bus stores change
+					 * codegen scheduling, and the mul+add fallback drifts 1 ulp
+					 * vs the pre-E10 baselines (which GCC -O2 contracted). The
+					 * explicit fmaf is the same operation on every toolchain, so
+					 * the effects-off render stays bit-identical to the state
+					 * before this branch added the bus writes. */
 					*outL = fmaf(val, gainLeft, *outL); outL++;
 					*outL = fmaf(val, gainRight, *outL); outL++;
 
