@@ -93,9 +93,9 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ## Not Supported (Yet)
 
 - MIDI Tuning Standard (microtonal)
-- GS Tone Modify 1–8 (`40 1x 30–37`) and the GS/XG reverb/chorus **type**
-  macros (`40 01 xx`, XG `02 01 …`) — acknowledged, not implemented (E10/E12)
-- Per-voice effect sends (effects are global mix)
+- GS Tone Modify 1–8 (`40 1x 30–37`) — acknowledged, no action (E12)
+- Dedicated GS delay / panning-delay unit (`40 01 35`) — acknowledged, no unit
+  yet (documented in `HARDENING.md`)
 
 ---
 
@@ -130,7 +130,48 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E1 — A/B parity harness against FluidSynth**  
+**Latest: E11 — Complete modulator model on the SF2.01 ID tables**  
+Real-font modulators now decode the way FluidSynth reads them. The source
+palette is exactly SF2.01 section 8.2.1 — index 0 (none), 2 (note-on
+velocity), 3 (note-on keynumber), 10 (poly pressure), 13 (channel pressure),
+14 (pitch wheel), 16 (pitch wheel sensitivity) and the `0x0080` CC flag; the
+fork's invented 7-bit GC-slot table (src 11–26 / 31–46 / 54–85 / 87–150
+mapped to CCs) and the `0x8000` extension sources are gone (spec: reserved,
+ignore — the 8.4.3 default channel-pressure modulator now uses spec source 13).
+The destination switch is the SF2.01 generator table: `initialAttenuation`
+(48), `coarseTune` (51), `fineTune` (52), the volume-envelope set 33–40
+(delay / attack / hold / decay / sustain / release + keynumTo hold / decay),
+the modulation-envelope set 25–32, and the LFO delay + frequency set 21–24.
+Note-on (static) contributions apply to the per-voice envelope and LFO
+parameters at note-on; dynamic (CC) tune modulators run through the
+per-block Dyn path like every other pitch target. The GM2 sound-controller
+defaults (CC71–75 behind `TSF_COMPAT_GM2_SOUND_CONTROLLERS`, off by default)
+use the same table. `tests/modfull.c` (14 checks, hash-comparison probes)
+pins it. A first attempt at this package used the original author's internal
+ID scheme, which silently mis-reads real-font pmod/imod records; this rekey
+is the fix. No default-render change: effects off, no active modulators,
+the audio hash is unchanged (`f47aab2025f11bf4` O2 / `2b048a59a25847b3` O0).
+
+**Previous: E10 — Per-voice effect buses, Freeverb reverb, GS/XG effect macros**  
+Every voice now drives its own chorus and reverb sends (chorus feeds
+reverb), so multiple voices no longer share one folded wet signal and a
+voice's wet tail is isolated from the others. The reverb stage is a
+sample-rate-scaled Freeverb (8 comb + 4 allpass per channel) with a
+0–100 ms pre-delay (`tsf_set_reverb_predelay`); chorus presets come from
+the GS table. GS DT1 global macros land: `40 01 3F` reverb preset
+(00/07 off, 01–06 = Room 1..Hall 2 / Plate), `40 01 3C` pre-delay,
+`40 01 3A` chorus preset, `40 01 35` delay/panning-delay (acknowledged —
+no dedicated delay unit yet); XG `02 01` reverb type (Hall / Room / Stage /
+Plate) and chorus type (Chorus / Celeste / Flanger) map onto the nearest GS
+presets. `tsf_lock_effects(f, on)` freezes the Sysex-macro
+surface (the direct APIs still work). The dry path is FMA-pinned so the
+effects-off render stays bit-identical (`f47aab2025f11bf4` unchanged;
+the clang baseline is `ca3c62f05681f7a9` because clang does not contract
+FMA). `tests/effects2.c` (35 checks) pins per-voice isolation, preset
+macros, pre-delay onset and the lock; effects cost ~3.3 % of one core
+@48 kHz (budget 10 %).
+
+**Previous: E1 — A/B parity harness against FluidSynth**  
 "Parity" now has a number. `tools/ab/` renders the full Appendix-D
 conformance corpus (a synthetic multi-bank SoundFont plus 16 MIDI files) with
 this engine and FluidSynth 2.x and scores five weighted categories:

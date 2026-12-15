@@ -115,18 +115,38 @@ modulated. `tsf_voice_lowpass_ramp()` runs once per rendered sample.
 - Preset (`pmod`) and instrument (`imod`) modulator records are read into each
   region (up to `TSF_MAX_MODULATORS`, default 8). Bag modulator index chains are
   clamped and forced monotonic during sanitization, like the generator chains.
-- Sources: MIDI continuous controllers (any CC number), channel pressure, note
-  velocity, key number, pitch wheel and pitch wheel sensitivity. Curve, polarity
-  and direction bits are applied (linear / concave / convex / switch, unipolar /
-  bipolar, positive / negative) and the second source together with the absolute
-  value transform are honoured.
-- Destinations: `initialFilterFc`, `initialAttenuation`, `modLfoToPitch`,
-  `vibLfoToPitch`, `modEnvToFilterFc`, `modLfoToFilterFc`, `modLfoToVolume`,
-  `chorusEffectsSend`, `reverbEffectsSend`, coarse and fine tune. Other
-  destinations are ignored (no invented behaviour).
-- Sources that cannot change while a note sounds (velocity, key) are evaluated at
-  note-on; sources that can (CC, channel pressure, pitch wheel) are re-evaluated
-  every render block, so mod wheel vibrato works on a sounding note.
+- **Source and destination IDs are the SF2.01 file encoding** (the bytes in
+  pmod/imod records, section 8.2.1 and 8.1) — the same values FluidSynth reads:
+  source index 0 (none, value 1), 2 (note-on velocity), 3 (note-on keynumber),
+  10 (poly pressure), 13 (channel pressure), 14 (pitch wheel), 16 (pitch wheel
+  sensitivity), and the `0x0080` flag selecting a MIDI CC (value = `cc`). Every
+  other 7-bit value is reserved: the whole modulator is ignored (contributes
+  zero). Earlier revisions of this engine used an internal GC-slot palette
+  (src 11–26 / 31–46 / 54–85 / 87–150 → CCs) and `0x8000` extension sources;
+  both are gone — they silently mis-read real-font modulators.
+- Curve, polarity and direction bits are applied (linear / concave / convex /
+  switch, unipolar / bipolar, positive / negative) and the second source
+  together with the absolute value transform are honoured.
+- Destinations (SF2.01 generator IDs): `modLfoToPitch` (5), `vibLfoToPitch` (6),
+  `modEnvToPitch` (7), `initialFilterFc` (8), `initialFilterQ` (9),
+  `modLfoToFilterFc` (10), `modEnvToFilterFc` (11), `modLfoToVolume` (13),
+  `chorusEffectsSend` (15), `reverbEffectsSend` (16), `pan` (17),
+  `initialAttenuation` (48), `coarseTune` (51), `fineTune` (52), the LFO delay +
+  frequency set 21–24, the modulation-envelope set 25–32 and the
+  volume-envelope set 33–40 (delay / attack / hold / decay / sustain / release
+  + keynumTo hold / decay). Everything else is ignored (no invented
+  behaviour).
+- Note-on (static) contributions apply at note-on: the 25–40 sets add to the
+  per-voice envelope parameters (times in timecents, vol-env sustain in cB
+  attenuation, mod-env sustain in 0.1 %, keynumTo terms in timecents per key)
+  and 21–24 to the per-voice LFO delay (timecents) and frequency (cents).
+  Velocity (2) and keynumber (3) are fixed at note-on; dynamic sources (CC,
+  poly/channel pressure, pitch wheel) are re-evaluated every render block, so
+  mod wheel vibrato works on a sounding note.
+- **LFO raw-value convention:** FreqModLFO / FreqVibLFO keep the file's raw
+  cents value and it is passed to the LFO unclamped — real fonts (the test
+  font included) use negative values for rates below the spec minimum, and
+  clamping them changed the default render.
 - The SF2.01 default modulators are installed for channel pressure -> vibrato
   depth and mod wheel -> vibrato depth (sections 8.4.3 / 8.4.4). The ones this
   engine already implements elsewhere (velocity/volume/expression attenuation,
@@ -273,6 +293,13 @@ ignored, matching FluidSynth).
   (`00 00 7F 00/01`) → bank mode GS + reset + clear.
 - Master Volume (`40 00 04`, 127 = unity), Master Key Shift (`40 00 05`,
   0x40 = 0, ±24) and Master Pan (`40 00 06`, 0x40 = centre, `0x00` = no-op).
+- Global effect macros (E10): `40 01 3F` reverb preset (00/07 off, 01–06 =
+  Room 1 / Room 2 / Room 3 / Hall 1 / Hall 2 / Plate), `40 01 3C` reverb
+  pre-delay (0–100 ms), `40 01 3A` chorus preset (00 off, 01–08),
+  `40 01 35` delay / panning delay (acknowledged, no dedicated delay unit
+  yet). All are gated to GS mode and frozen by `tsf_lock_effects` (the
+  direct APIs `tsf_set_reverb_preset` / `tsf_set_chorus_preset` /
+  `tsf_set_reverb_predelay` are not gated).
 - Part parameters (`40 1x P`): the part nibble maps to a channel
   (`0`→idx 9, `1–9`→idx n−1, `A–F`→idx n): `00`→CC0 (bank MSB), `01`→program
   change, `15`→Use-for-Rhythm-Part (1/2 = drum: sets the drum flag + program 0),
@@ -286,7 +313,10 @@ ignored, matching FluidSynth).
 **XG (43 1n 4C …):** `1n` = `0x10` (global) or `0x10+(n−1)` (part n).
 - System On / factory reset (`00 00 7E/7F`, data 0) → bank mode XG + reset +
   clear. Master Volume (`00 00 04`), Master Transpose (`00 00 06`, ±24).
-  Reverb/Chorus type (`02 01 …`) is acknowledged (E10).
+  Reverb type (`02 01 00/01`: Hall / Room / Stage / Plate) and chorus type
+  (`02 01 20/21`: Chorus / Celeste / Flanger) map onto the nearest GS presets
+  (tuned approximation — Stage has no GS equivalent → Hall 2, Celeste →
+  Chorus 2); frozen by `tsf_lock_effects`.
 - Part parameters (`08 nn P`, nn = part number 1–15 → idx nn−1): `00`→CC0,
   `01`→CC32, `02`→program change, `07`→Part Mode (1–5 = drum: sets the drum
   flag + program 0), `08`→note shift (file part transpose, ±24), `0B`→CC7,
