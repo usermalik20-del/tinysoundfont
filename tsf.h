@@ -4261,10 +4261,7 @@ TSFDEF int tsf_get_voice_count(tsf* f)
 	return tsf_active_voice_count(f);
 }
 
-/* GS reverb presets from Roland SC-88/88Pro documentation.
- * roomsize: comb feedback, damp: one-pole low-pass in feedback,
- * width: stereo width (0-100), level: output level.
- */
+/* GS reverb presets: roomsize, damp, width, level. */
 static const struct { float roomsize, damp, width, level; } gs_reverb_presets[8] =
 {
 	{ 0.2f,  0.0f,  50.0f,  0.9f },  /* 0: Room 1 */
@@ -4274,8 +4271,12 @@ static const struct { float roomsize, damp, width, level; } gs_reverb_presets[8]
 	{ 0.8f,  1.0f,  50.0f,  0.5f },  /* 4: Hall 2 */
 	{ 0.6f,  0.5f,  50.0f,  0.6f },  /* 5: Plate */
 	{ 0.5f,  0.3f,  50.0f,  0.7f },  /* 6: Delay */
-	{ 0.5f,  0.3f,  50.0f,  0.7f },  /* 7: Panning Delay (same as Delay, no separate width) */
+	{ 0.5f,  0.3f,  50.0f,  0.7f },  /* 7: Panning Delay */
 };
+
+/* Freeverb tunings at 44.1 kHz */
+static const int freeverb_comb_tunes[8] = { 1116, 1188, 1277, 1356, 1441, 1533, 1630, 1717 };
+static const int freeverb_ap_tunes[4] = { 556, 441, 225, 119 };
 
 /* GS chorus presets: nr_voices, level, speed_hz, depth_ms, type (0=sine, 1=square) */
 static const struct { int nr; float level; float speed; float depth; int type; } gs_chorus_presets[8] =
