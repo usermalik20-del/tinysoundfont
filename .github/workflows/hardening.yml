@@ -114,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install FluidSynth
-        run: sudo apt-get update && sudo apt-get install -y fluidsynth
+        run: sudo apt-get update && sudo apt-get install -y fluidsynth python3-numpy
       - name: Show toolchain
         run: gcc --version | head -1 && fluidsynth --version 2>&1 | head -1
       - name: Run the A/B parity harness
