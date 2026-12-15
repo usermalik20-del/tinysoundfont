@@ -403,7 +403,11 @@ enum
 	 * sounding then stacks a new voice instead of releasing the old one, and
 	 * the overflow steal order is the old "furthest into release, else
 	 * oldest" rule instead of the weighted score below. */
-	TSF_COMPAT_CLASSIC_VOICE_HANDLING = 2
+	TSF_COMPAT_CLASSIC_VOICE_HANDLING = 2,
+	/* E11: install the GM2 sound-controller default modulators (CC71 -> Q,
+	 * CC72 -> vol release, CC73 -> vol attack, CC74 -> filter cutoff,
+	 * CC75 -> vol decay, bipolar around 64). Off by default. */
+	TSF_COMPAT_GM2_SOUND_CONTROLLERS = 4
 };
 TSFDEF int tsf_set_compat(tsf* f, int flags);
 TSFDEF void tsf_lock_effects(tsf* f, int on);
@@ -854,6 +858,7 @@ struct tsf_voice
 	float modChorusSend, modReverbSend;
 	float modPan, modPanDyn;   /* SF2.04 dest 17: pan offset, -0.5..+0.5 added to region->pan */
 	float modFilterQ, modFilterQDyn;  /* SF2.04 dest 9: filter resonance in 0.1 dB steps */
+	float modVolEnvAttack, modVolEnvDecay, modVolEnvRelease; /* SF2.04 dest 31/33/35, timecents */
 	unsigned char modVelocity;
 	unsigned char polyPressure; /* MIDI key pressure for this key (127 at note-on) */
 	int heldSostenuto;
@@ -1326,6 +1331,16 @@ static void tsf_region_add_default_mods(struct tsf_region* region)
 	 * FluidSynth) neutralize it. */
 	tsf_region_add_mod(region, (tsf_u16)(TSF_MOD_GC_POS_UNI | 1), TSF_MOD_DEST_FILTERFC, -2400, 0, TSF_MOD_LINEAR, 0);
 #endif
+	/* GM2 sound controllers (TSF_COMPAT_GM2_SOUND_CONTROLLERS). These follow the
+	 * General MIDI level 2 sound controller defaults, bipolar around 64, and are
+	 * skipped by the apply loop unless the compat flag is set. The 0x8000 bit in
+	 * transOper marks them so they never dedup against a real font modulator and
+	 * can be gated per instance; it is not a render transform bit. */
+	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 71), 9,  96, 0, TSF_MOD_LINEAR | 0x8000, 0);   /* CC71 -> resonance */
+	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 72), 35, 1200, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC72 -> release */
+	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 73), 31, 1200, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC73 -> attack */
+	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 74), 8, -2400, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC74 -> cutoff */
+	tsf_region_add_mod(region, (tsf_u16)(0x0200 | 75), 33, 1200, 0, TSF_MOD_LINEAR | 0x8000, 0); /* CC75 -> decay */
 }
 
 static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int fontSampleCount)
@@ -2156,6 +2171,7 @@ static void tsf_voice_apply_modulators(tsf* f, struct tsf_voice* v, int dynamicO
 		v->modPitchCents = v->modPitchCentsDyn = v->modFilterFc = v->modAttenuationDB = 0.0f;
 		v->modVibLfoToPitch = v->modModLfoToPitch = v->modModLfoToFilterFc = v->modModLfoToVolume = 0.0f;
 		v->modPan = v->modPanDyn = v->modFilterQ = v->modFilterQDyn = 0.0f;
+		v->modVolEnvAttack = v->modVolEnvDecay = v->modVolEnvRelease = 0.0f;
 		v->modChorusSend = region->chorusSend * 0.001f;
 		v->modReverbSend = region->reverbSend * 0.001f;
 		v->hasDynamicMod = 0;
@@ -2165,6 +2181,8 @@ static void tsf_voice_apply_modulators(tsf* f, struct tsf_voice* v, int dynamicO
 		const struct tsf_modulator* m = &region->modulators[i];
 		int dyn = tsf_mod_is_dynamic(m);
 		float value;
+		if ((m->transOper & 0x8000) && !(f->compatFlags & TSF_COMPAT_GM2_SOUND_CONTROLLERS))
+			continue; /* a GM2 sound-controller default while the compat flag is off */
 		if (!dynamicOnly && dyn)
 		{
 			v->hasDynamicMod |= 8;
@@ -2197,6 +2215,9 @@ static void tsf_voice_apply_modulators(tsf* f, struct tsf_voice* v, int dynamicO
 			case 45: if (dyn) v->modAttenuationDBDyn += value * 0.01f; else v->modAttenuationDB += value * 0.01f; break; /* attenuation, 0.01 dB */
 			case 48: if (!dyn) v->modPitchCents += value * 100.0f; break; /* coarse tune (SF2.04) */
 			case 49: if (!dyn) v->modPitchCents += value; break;          /* fine tune (SF2.04) */
+			case 31: if (!dyn) v->modVolEnvAttack += value; break;   /* vol env attack, timecents */
+			case 33: if (!dyn) v->modVolEnvDecay += value; break;    /* vol env decay, timecents */
+			case 35: if (!dyn) v->modVolEnvRelease += value; break;  /* vol env release, timecents */
 			default: break; /* unsupported destination */
 		}
 	}
@@ -3220,7 +3241,16 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		voice->loopEnd = (doLoop ? region->loop_end : 0);
 
 		// Setup envelopes.
-		tsf_voice_envelope_setup(&voice->ampenv, &region->ampenv, key, midiVelocity, TSF_TRUE, f->outSampleRate);
+		if (voice->modVolEnvAttack || voice->modVolEnvDecay || voice->modVolEnvRelease)
+		{
+			struct tsf_envelope aenv = region->ampenv;
+			aenv.attack += voice->modVolEnvAttack;
+			aenv.decay += voice->modVolEnvDecay;
+			aenv.release += voice->modVolEnvRelease;
+			tsf_voice_envelope_setup(&voice->ampenv, &aenv, key, midiVelocity, TSF_TRUE, f->outSampleRate);
+		}
+		else
+			tsf_voice_envelope_setup(&voice->ampenv, &region->ampenv, key, midiVelocity, TSF_TRUE, f->outSampleRate);
 		tsf_voice_envelope_setup(&voice->modenv, &region->modenv, key, midiVelocity, TSF_FALSE, f->outSampleRate);
 
 		// Setup lowpass filter.
