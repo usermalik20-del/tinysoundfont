@@ -295,6 +295,9 @@ TSFDEF int tsf_sysex_gs(tsf* f, const unsigned char* data, int len);
  */
 TSFDEF int tsf_set_reverb_preset(tsf* f, int preset);
 TSFDEF int tsf_set_chorus_preset(tsf* f, int preset);
+/* E10: GS 40 01 3C reverb pre-delay, 0-100 ms (clamped). Works whether or
+ * not the effects stage is currently active. */
+TSFDEF int tsf_set_reverb_predelay(tsf* f, float ms);
 
 // Set the maximum number of voices to play simultaneously
 // Depending on the soundfond, one note can cause many new voices to be started,
@@ -4354,6 +4357,17 @@ TSFDEF int tsf_set_chorus_preset(tsf* f, int preset)
 	return 1;
 }
 
+TSFDEF int tsf_set_reverb_predelay(tsf* f, float ms)
+{
+	struct tsf_effects* e;
+	if (!f) return 0;
+	if (ms < 0.0f) ms = 0.0f; else if (ms > 100.0f) ms = 100.0f;
+	e = (f->effects ? f->effects : tsf_effects_ensure(f));
+	if (!e) return 0;
+	e->preDelayMs = ms;
+	return 1;
+}
+
 /* ============================================================================
  * System Exclusive (E6): one entry point for Universal / GS / XG
  *
@@ -4505,9 +4519,37 @@ static int tsf_sysex_gs_dt1(tsf* f, const unsigned char* d, int n)
 				f->fileMasterPan = ((float)d[7] - 64.0f) / 63.0f;
 			return 1;
 		}
-		/* The effect macros (40 00 07 GS mode set, 40 01 xx reverb/chorus) are
-		 * E10; every other global parameter is acknowledged with no action. */
+		if (base == 0x07) { tsf_set_bank_mode(f, d[7] ? TSF_BANK_GS : TSF_BANK_GM); return 1; } /* GS mode set */
+		/* Every other global parameter is acknowledged with no action. */
 		return 1;
+	}
+
+	/* Effect macros: 40 01 <param> <data>. Roland does not publish the
+	 * internal reverb / chorus / delay values; the mappings to the bundled
+	 * GS preset tables are tuned approximations (see HARDENING.md). While
+	 * tsf_lock_effects is on, all of these are acknowledged and ignored;
+	 * CC91/CC93 sends are unaffected (they are CCs, not macros). */
+	if (a2 == 0x01)
+	{
+		int val = d[7];
+		if (f->effectsLocked) return 1;
+		switch (base)
+		{
+		case 0x3F: /* reverb effect: 00/07 off, 01-06 = GS reverb presets */
+			if (val >= 1 && val <= 6) tsf_set_reverb_preset(f, val - 1);
+			else if (val == 0 || val == 7) tsf_set_reverb_params(f, 0.0f, 0.0f, 0.0f, 0.0f);
+			return 1;
+		case 0x3C: tsf_set_reverb_predelay(f, (float)val); return 1; /* reverb pre-delay, 0-100 ms */
+		case 0x3A: /* chorus effect: 01-08 = GS chorus presets, 00 off */
+			if (val >= 1 && val <= 8) tsf_set_chorus_preset(f, val - 1);
+			else if (val == 0) tsf_set_chorus(f, 2, 0.0f, 0.6f, 4.0f, 0);
+			return 1;
+		case 0x35: /* delay / panning delay: no dedicated delay unit yet
+				 * (documented gap in HARDENING.md); acknowledged. */
+			return 1;
+		default:
+			return 1;
+		}
 	}
 
 	/* Part parameters: 40 1x <param>. The part nibble is the low nibble of a2.
@@ -4577,7 +4619,25 @@ static int tsf_sysex_xg(tsf* f, const unsigned char* d, int n)
 			if (base == 0x04) { f->fileMasterVolume = (float)d[6] / 127.0f; return 1; }
 			if (base == 0x06) { tsf_set_file_master_transpose(f, (int)d[6] - 0x40); return 1; }
 		}
-		if (a1 == 0x02 && a2 == 0x01) return 1; /* reverb / chorus type: E10 */
+		if (a1 == 0x02 && a2 == 0x01)
+		{
+			/* Reverb type (00: 0 Hall 1 Room 2 Stage 3 Plate) and chorus type
+			 * (20: 0 Chorus 1 Celeste 2 Flanger). Mapped to the nearest GS
+			 * presets (tuned approximation; Stage has no GS equivalent ->
+			 * Hall 2, Celeste -> Chorus 2). Ignored while effects are locked. */
+			if (f->effectsLocked) return 1;
+			if (base == 0x00 || base == 0x01)
+			{
+				static const int xg_reverb_to_gs[4] = { 3, 0, 4, 5 };
+				if (d[6] <= 3) tsf_set_reverb_preset(f, xg_reverb_to_gs[d[6]]);
+			}
+			else if (base == 0x20 || base == 0x21)
+			{
+				static const int xg_chorus_to_gs[4] = { 0, 1, 5, 0 };
+				if (d[6] <= 3) tsf_set_chorus_preset(f, xg_chorus_to_gs[d[6]]);
+			}
+			return 1;
+		}
 		return 1;
 	}
 
