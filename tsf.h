@@ -295,6 +295,9 @@ TSFDEF int tsf_sysex_gs(tsf* f, const unsigned char* data, int len);
  */
 TSFDEF int tsf_set_reverb_preset(tsf* f, int preset);
 TSFDEF int tsf_set_chorus_preset(tsf* f, int preset);
+/* E10: GS 40 01 3C reverb pre-delay, 0-100 ms (clamped). Works whether or
+ * not the effects stage is currently active. */
+TSFDEF int tsf_set_reverb_predelay(tsf* f, float ms);
 
 // Set the maximum number of voices to play simultaneously
 // Depending on the soundfond, one note can cause many new voices to be started,
@@ -403,6 +406,7 @@ enum
 	TSF_COMPAT_CLASSIC_VOICE_HANDLING = 2
 };
 TSFDEF int tsf_set_compat(tsf* f, int flags);
+TSFDEF void tsf_lock_effects(tsf* f, int on);
 
 /* E9: same-note retrigger and weighted voice stealing. */
 /* Overflow weights. The score of a sounding voice is the sum of
@@ -687,6 +691,7 @@ struct tsf
 	 * FluidSynth level curves. TSF_COMPAT_CLASSIC_CURVES restores the pre-E8
 	 * linear velocity + cubed CC7/CC11 curve and unscaled initial attenuation. */
 	int compatFlags;
+	int effectsLocked; /* E10: when 1, sysex macros for effects are ignored */
 
 	/* Lazy loading */
 	unsigned int lazyFlags;              /* TSF_LOAD_LAZY_SAMPLES | TSF_LOAD_PREFETCH_NEXT */
@@ -873,8 +878,8 @@ struct tsf_voice
  * Reverb: 4 parallel combs per channel into 2 allpass per channel.
  * roomsize scales the comb feedback, damp is a one-pole low-pass on the comb
  * feedback path, width narrows the stereo image (100 = unchanged). */
-#define TSF_FX_COMBS 4
-#define TSF_FX_ALLPASS 2
+#define TSF_FX_COMBS 8
+#define TSF_FX_ALLPASS 4
 #define TSF_FX_MAX_CHORUS 8
 struct tsf_effects
 {
@@ -887,12 +892,21 @@ struct tsf_effects
 	int chorusPos;
 	float chorusPhase[TSF_FX_MAX_CHORUS];
 	float reverbRoomsize, reverbDamp, reverbWidth;
-	float reverbMix;
+	float preDelayMs;
+	float chorusReverbSend;
 	float* reverb[2];
 	int reverbSize;
 	int combOffset[TSF_FX_COMBS], combLen[TSF_FX_COMBS], combPos[TSF_FX_COMBS];
 	float combStore[2][TSF_FX_COMBS];
 	int apOffset[TSF_FX_ALLPASS], apLen[TSF_FX_ALLPASS], apPos[TSF_FX_ALLPASS];
+	float* chorusBus;
+	float* reverbBusL;
+	float* reverbBusR;
+	float* preDelayL;
+	float* preDelayR;
+	int busSize;
+	int preDelaySize;
+	int preDelayPos;
 };
 static void tsf_effects_free(struct tsf_effects* e);
 
@@ -2223,8 +2237,21 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 					// Low-pass filter.
 					if (tmpLowpass.active) { tsf_voice_lowpass_ramp(&tmpLowpass); val = tsf_voice_lowpass_process(&tmpLowpass, val); }
 
-					*outL++ += val * gainLeft;
-					*outL++ += val * gainRight;
+					int idx = (int)(outL - outputBuffer) / 2;
+					if (f->effects && idx < f->effects->busSize)
+					{
+						f->effects->chorusBus[idx] += val * gainMono * v->modChorusSend;
+						f->effects->reverbBusL[idx] += val * gainLeft * v->modReverbSend;
+						f->effects->reverbBusR[idx] += val * gainRight * v->modReverbSend;
+					}
+					/* Pin FMA contraction: the adjacent effect-bus stores change
+					 * codegen scheduling, and the mul+add fallback drifts 1 ulp
+					 * vs the pre-E10 baselines (which GCC -O2 contracted). The
+					 * explicit fmaf is the same operation on every toolchain, so
+					 * the effects-off render stays bit-identical to the state
+					 * before this branch added the bus writes. */
+					*outL = fmaf(val, gainLeft, *outL); outL++;
+					*outL = fmaf(val, gainRight, *outL); outL++;
 
 					// Next sample.
 					tmpSourceSamplePosition += pitchRatio;
@@ -2252,6 +2279,13 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 					// Low-pass filter.
 					if (tmpLowpass.active) { tsf_voice_lowpass_ramp(&tmpLowpass); val = tsf_voice_lowpass_process(&tmpLowpass, val); }
 
+					int idx = (outL - outputBuffer);
+					if (f->effects && idx < f->effects->busSize)
+					{
+						f->effects->chorusBus[idx] += val * gainMono * v->modChorusSend;
+						f->effects->reverbBusL[idx] += val * gainLeft * v->modReverbSend;
+						f->effects->reverbBusR[idx] += val * gainRight * v->modReverbSend;
+					}
 					*outL++ += val * gainLeft;
 					*outR++ += val * gainRight;
 
@@ -2280,6 +2314,13 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 					// Low-pass filter.
 					if (tmpLowpass.active) { tsf_voice_lowpass_ramp(&tmpLowpass); val = tsf_voice_lowpass_process(&tmpLowpass, val); }
 
+					int idx = (outL - outputBuffer);
+					if (f->effects && idx < f->effects->busSize)
+					{
+						f->effects->chorusBus[idx] += val * gainMono * v->modChorusSend;
+						f->effects->reverbBusL[idx] += val * gainMono * 0.5f * v->modReverbSend;
+						f->effects->reverbBusR[idx] += val * gainMono * 0.5f * v->modReverbSend;
+					}
 					*outL++ += val * gainMono;
 
 					// Next sample.
@@ -3203,6 +3244,8 @@ static void tsf_effects_free(struct tsf_effects* e)
 	if (!e) return;
 	for (i = 0; i < TSF_FX_MAX_CHORUS; i++) TSF_FREE(e->chorus[i]);
 	TSF_FREE(e->reverb[0]); TSF_FREE(e->reverb[1]);
+	TSF_FREE(e->chorusBus); TSF_FREE(e->reverbBusL); TSF_FREE(e->reverbBusR);
+	TSF_FREE(e->preDelayL); TSF_FREE(e->preDelayR);
 	TSF_FREE(e);
 }
 
@@ -3219,6 +3262,26 @@ static struct tsf_effects* tsf_effects_ensure(tsf* f)
 	e->reverbRoomsize = 0.844f;
 	e->reverbDamp = 0.35f;
 	e->reverbWidth = 100.0f;
+	e->preDelayMs = 0.0f;
+	e->chorusReverbSend = 0.5f; /* GS: chorus output also feeds the reverb */
+
+	e->busSize = 8192; /* per-block send bus: covers render blocks up to ~170 ms at 48 kHz */
+	e->chorusBus = (float*)TSF_MALLOC(sizeof(float) * e->busSize);
+	e->reverbBusL = (float*)TSF_MALLOC(sizeof(float) * e->busSize);
+	e->reverbBusR = (float*)TSF_MALLOC(sizeof(float) * e->busSize);
+	
+	e->preDelaySize = (int)(0.1f * f->outSampleRate) + 128;
+	e->preDelayL = (float*)TSF_MALLOC(sizeof(float) * e->preDelaySize);
+	e->preDelayR = (float*)TSF_MALLOC(sizeof(float) * e->preDelaySize);
+	TSF_MEMSET(e->preDelayL, 0, sizeof(float) * (size_t)e->preDelaySize);
+	TSF_MEMSET(e->preDelayR, 0, sizeof(float) * (size_t)e->preDelaySize);
+	
+	if (!e->chorusBus || !e->reverbBusL || !e->reverbBusR || !e->preDelayL || !e->preDelayR)
+	{
+		tsf_effects_free(e);
+		return TSF_NULL;
+	}
+	
 	f->effects = e;
 	return e;
 }
@@ -3262,6 +3325,11 @@ TSFDEF int tsf_set_chorus(tsf* f, int nr_voices, float level, float speed_hz, fl
 	return 1;
 }
 
+/* Freeverb tunings at 44.1 kHz (Jezar's public-domain Freeverb: 8 comb delays
+ * and 4 allpass delays per side, one Freeverb chain per stereo side). */
+static const int freeverb_comb_tunes[8] = { 1116, 1188, 1277, 1356, 1441, 1533, 1630, 1717 };
+static const int freeverb_ap_tunes[4] = { 556, 441, 225, 119 };
+
 TSFDEF int tsf_set_reverb_params(tsf* f, float roomsize, float damping, float width, float level)
 {
 	struct tsf_effects* e;
@@ -3280,22 +3348,22 @@ TSFDEF int tsf_set_reverb_params(tsf* f, float roomsize, float damping, float wi
 	if (level > 0.0f)
 	{
 		/* Fixed comb / allpass tunings scaled to the output sample rate. */
-		static const int combTune[TSF_FX_COMBS] = { 1116, 1188, 1277, 1356 };
-		static const int apTune[TSF_FX_ALLPASS] = { 556, 441 };
 		reverbSize = 0;
 		for (i = 0; i < TSF_FX_COMBS; i++)
 		{
+			int len = (int)(freeverb_comb_tunes[i] * f->outSampleRate / 44100.0f);
+			if (len < 1) len = 1;
+			e->combLen[i] = len;
 			e->combOffset[i] = reverbSize;
-			e->combLen[i] = (int)(combTune[i] * f->outSampleRate / 44100.0f);
-			if (e->combLen[i] < 32) e->combLen[i] = 32;
-			reverbSize += e->combLen[i];
+			reverbSize += len;
 		}
 		for (i = 0; i < TSF_FX_ALLPASS; i++)
 		{
+			int len = (int)(freeverb_ap_tunes[i] * f->outSampleRate / 44100.0f);
+			if (len < 1) len = 1;
+			e->apLen[i] = len;
 			e->apOffset[i] = reverbSize;
-			e->apLen[i] = (int)(apTune[i] * f->outSampleRate / 44100.0f);
-			if (e->apLen[i] < 16) e->apLen[i] = 16;
-			reverbSize += e->apLen[i];
+			reverbSize += len;
 		}
 		if (e->reverbSize != reverbSize)
 		{
@@ -3306,8 +3374,8 @@ TSFDEF int tsf_set_reverb_params(tsf* f, float roomsize, float damping, float wi
 				if (!e->reverb[ch]) { e->reverbSize = 0; return 0; }
 				TSF_MEMSET(e->reverb[ch], 0, sizeof(float) * (size_t)reverbSize);
 			}
+			e->reverbSize = reverbSize;
 		}
-		e->reverbSize = reverbSize;
 		for (i = 0; i < TSF_FX_COMBS; i++) e->combPos[i] = 0;
 		for (i = 0; i < TSF_FX_ALLPASS; i++) e->apPos[i] = 0;
 	}
@@ -3352,26 +3420,29 @@ TSFDEF int tsf_get_reverb_params(tsf* f, float* roomsize, float* damping, float*
 }
 
 /* Apply chorus and reverb to an already mixed buffer. Called from
- * tsf_render_float, so it must not allocate or block. */
+ * tsf_render_float, so it must not allocate or block.
+ *
+ * E10 per-voice routing: while rendering, each voice adds its own
+ * send-scaled output to e->chorusBus / e->reverbBusL/R (zeroed per block
+ * at the top of tsf_render_float). Wet therefore follows each channel's
+ * own CC91/CC93: a channel with a zero send no longer picks up wet tails
+ * from other channels' sends (the old code folded the maximum send over
+ * the whole mix). The chorus output feeds the reverb input (GS
+ * 40 01 3F semantics) scaled by e->chorusReverbSend, and the reverb input
+ * passes through a 0-100 ms pre-delay (GS 40 01 3C) before the Freeverb
+ * combs. Feedback state is flushed below 1e-20 (denormal guard). Render
+ * blocks longer than e->busSize frames are effected for the first
+ * busSize frames only. */
 static void tsf_effects_process(tsf* f, float* buffer, int samples)
 {
 	struct tsf_effects* e = f->effects;
-	struct tsf_voice *v, *vEnd;
-	float sendC = 0.0f, sendR = 0.0f;
-	int i, ch, comb, ap, chorusNR;
 	float chorusBase, lfoStep, reverbFeedback;
-	const float allpassFeedback = 0.5f;
+	int i, ch, comb, ap, chorusNR;
+	int fxN, preDelaySamples, pdPos;
 	if (!e || samples <= 0) return;
-	vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
-	for (v = f->voices; v != vEnd; v++)
-	{
-		if (v->playingPreset == -1) continue;
-		if (v->modChorusSend > sendC) sendC = v->modChorusSend;
-		if (v->modReverbSend > sendR) sendR = v->modReverbSend;
-	}
-	sendC = (sendC > 1.0f ? 1.0f : sendC) * e->chorusLevel;
-	sendR = (sendR > 1.0f ? 1.0f : sendR) * e->reverbLevel;
-	if (sendC <= 0.0f && sendR <= 0.0f) return;
+	if (e->chorusLevel <= 0.0f && e->reverbLevel <= 0.0f) return;
+
+	fxN = (samples < e->busSize ? samples : e->busSize);
 
 	chorusBase = 0.012f * f->outSampleRate;                    /* 12 ms nominal delay */
 	lfoStep = (float)(2.0 * TSF_PI * e->chorusSpeedHz / f->outSampleRate);
@@ -3379,90 +3450,120 @@ static void tsf_effects_process(tsf* f, float* buffer, int samples)
 	chorusNR = e->chorusNR;
 	if (chorusNR < 1) chorusNR = 1; else if (chorusNR > TSF_FX_MAX_CHORUS) chorusNR = TSF_FX_MAX_CHORUS;
 
-	for (i = 0; i < samples; i++)
+	preDelaySamples = (int)(e->preDelayMs * 0.001f * (float)f->outSampleRate);
+	if (preDelaySamples > e->preDelaySize - 2) preDelaySamples = e->preDelaySize - 2;
+	if (preDelaySamples < 0) preDelaySamples = 0;
+	pdPos = e->preDelayPos;
+
 	{
-		float inL, inR, outL = 0.0f, outR = 0.0f;
-		if (f->outputmode == TSF_STEREO_UNWEAVED) { inL = buffer[i]; inR = buffer[samples + i]; }
-		else if (f->outputmode == TSF_STEREO_INTERLEAVED) { inL = buffer[i * 2]; inR = buffer[i * 2 + 1]; }
-		else { inL = inR = buffer[i]; }
+		int doChorus = (e->chorusLevel > 0.0f && e->chorusSize > 0);
+		int doReverb = (e->reverbLevel > 0.0f && e->reverbSize > 0);
+		float chorusGain = e->chorusLevel / (float)chorusNR;
+		float widthFactor = e->reverbWidth * 0.01f * 0.5f;
 
-		if (sendC > 0.0f && e->chorusSize > 0)
+		for (i = 0; i < fxN; i++)
 		{
-			float in = (inL + inR) * 0.5f; /* the chorus is a mono effect */
-			float wet = 0.0f;
-			for (ch = 0; ch < chorusNR; ch++)
-			{
-				float* line = e->chorus[ch];
-				float phase = e->chorusPhase[ch];
-				float wave = (e->chorusType ? (phase < 0.5f ? 1.0f : -1.0f) : (float)TSF_SIN(2.0 * TSF_PI * phase));
-				float delay = chorusBase + e->chorusDepthSamples * wave;
-				int dpos = e->chorusPos - (int)delay;
-				float frac = delay - (float)(int)delay;
-				float s0, s1;
-				while (dpos < 0) dpos += e->chorusSize;
-				if (dpos >= e->chorusSize) dpos -= e->chorusSize;
-				s0 = line[dpos];
-				s1 = line[(dpos + 1 >= e->chorusSize ? 0 : dpos + 1)];
-				wet += s0 + (s1 - s0) * frac;
-				line[e->chorusPos] = in + s0 * 0.2f; /* a little feedback for warmth */
-			}
-			e->chorusPos++;
-			if (e->chorusPos >= e->chorusSize) e->chorusPos = 0;
-			for (ch = 0; ch < chorusNR; ch++)
-			{
-				e->chorusPhase[ch] += lfoStep;
-				if (e->chorusPhase[ch] >= 1.0f) e->chorusPhase[ch] -= 1.0f;
-			}
-			outL += wet / (float)chorusNR;
-			outR += wet / (float)chorusNR;
-		}
+			float inL, inR, outL, outR;
+			if (f->outputmode == TSF_STEREO_UNWEAVED) { inL = buffer[i]; inR = buffer[samples + i]; }
+			else if (f->outputmode == TSF_STEREO_INTERLEAVED) { inL = buffer[i * 2]; inR = buffer[i * 2 + 1]; }
+			else { inL = inR = buffer[i]; }
+			outL = 0.0f;
+			outR = 0.0f;
 
-		if (sendR > 0.0f && e->reverbSize > 0)
-		{
-			float wetL = 0.0f, wetR = 0.0f;
-			for (ch = 0; ch < 2; ch++)
+			if (doChorus)
 			{
-				float* rvb = e->reverb[ch];
-				float input = (ch ? inR : inL) * 0.5f;
-				float acc = 0.0f;
-				for (comb = 0; comb < TSF_FX_COMBS; comb++)
+				float in = e->chorusBus[i]; /* per-voice sends, 0 when none */
+				float wet = 0.0f;
+				for (ch = 0; ch < chorusNR; ch++)
 				{
-					float* line = rvb + e->combOffset[comb];
-					int len = e->combLen[comb], pos = e->combPos[comb];
-					float y = line[pos];
-					acc += y;
-					e->combStore[ch][comb] = y * (1.0f - e->reverbDamp) + e->combStore[ch][comb] * e->reverbDamp;
-					line[pos] = input + e->combStore[ch][comb] * reverbFeedback;
-					if (++pos >= len) pos = 0;
-					e->combPos[comb] = pos;
+					float* line = e->chorus[ch];
+					float phase = e->chorusPhase[ch];
+					float wave = (e->chorusType ? (phase < 0.5f ? 1.0f : -1.0f) : (float)TSF_SIN(2.0 * TSF_PI * phase));
+					float delay = chorusBase + e->chorusDepthSamples * wave;
+					int dpos = e->chorusPos - (int)delay;
+					float frac = delay - (float)(int)delay;
+					float s0, s1;
+					while (dpos < 0) dpos += e->chorusSize;
+					if (dpos >= e->chorusSize) dpos -= e->chorusSize;
+					s0 = line[dpos];
+					s1 = line[(dpos + 1 >= e->chorusSize ? 0 : dpos + 1)];
+					wet += s0 + (s1 - s0) * frac;
+					line[e->chorusPos] = in + s0 * 0.2f; /* a little feedback for warmth */
 				}
-				acc *= 0.25f;
-				for (ap = 0; ap < TSF_FX_ALLPASS; ap++)
+				e->chorusPos++;
+				if (e->chorusPos >= e->chorusSize) e->chorusPos = 0;
+				for (ch = 0; ch < chorusNR; ch++)
 				{
-					float* line = rvb + e->apOffset[ap];
-					int len = e->apLen[ap], pos = e->apPos[ap];
-					float y = line[pos];
-					float out = -acc + y;
-					line[pos] = acc + y * allpassFeedback;
-					if (++pos >= len) pos = 0;
-					e->apPos[ap] = pos;
-					acc = out;
+					e->chorusPhase[ch] += lfoStep;
+					if (e->chorusPhase[ch] >= 1.0f) e->chorusPhase[ch] -= 1.0f;
 				}
-				if (ch) wetR = acc; else wetL = acc;
+				outL = wet * chorusGain;
+				outR = outL;
 			}
-			/* Stereo width: 100 keeps the image, 0 collapses to mono. */
-			{
-				float mid = (wetL + wetR) * 0.5f;
-				float side = (wetL - wetR) * 0.5f * (e->reverbWidth * 0.01f);
-				outL += mid + side;
-				outR += mid - side;
-			}
-		}
 
-		if (f->outputmode == TSF_STEREO_UNWEAVED) { buffer[i] = inL + outL * sendC + outL * sendR; buffer[samples + i] = inR + outR * sendC + outR * sendR; }
-		else if (f->outputmode == TSF_STEREO_INTERLEAVED) { buffer[i * 2] = inL + outL * sendC + outL * sendR; buffer[i * 2 + 1] = inR + outR * sendC + outR * sendR; }
-		else buffer[i] = inL + (outL + outR) * 0.5f * (sendC + sendR);
+			if (doReverb)
+			{
+				float inL2 = e->reverbBusL[i] + outL * e->chorusReverbSend;
+				float inR2 = e->reverbBusR[i] + outR * e->chorusReverbSend;
+				float dl, dr;
+				if (preDelaySamples > 0)
+				{
+					int rPos = pdPos - preDelaySamples;
+					if (rPos < 0) rPos += e->preDelaySize;
+					dl = e->preDelayL[rPos];
+					dr = e->preDelayR[rPos];
+					e->preDelayL[pdPos] = inL2;
+					e->preDelayR[pdPos] = inR2;
+					pdPos++;
+					if (pdPos >= e->preDelaySize) pdPos = 0;
+				}
+				else { dl = inL2; dr = inR2; }
+
+				float wetL = 0.0f, wetR = 0.0f;
+				for (ch = 0; ch < 2; ch++)
+				{
+					float* rvb = e->reverb[ch];
+					float input = (ch ? dr : dl);
+					float acc = 0.0f;
+					for (comb = 0; comb < TSF_FX_COMBS; comb++)
+					{
+						float* line = rvb + e->combOffset[comb];
+						int len = e->combLen[comb], pos = e->combPos[comb];
+						float y = line[pos];
+						float s = e->combStore[ch][comb] * e->reverbDamp + y * (1.0f - e->reverbDamp);
+						acc += y;
+						/* denormal guard on the slow feedback state only */
+						s = (s > -1e-20f && s < 1e-20f) ? 0.0f : s;
+						e->combStore[ch][comb] = s;
+						line[pos] = input + s * reverbFeedback;
+						if (++pos >= len) pos = 0;
+						e->combPos[comb] = pos;
+					}
+					acc *= 0.25f; /* normalise the 8 combs */
+					for (ap = 0; ap < TSF_FX_ALLPASS; ap++)
+					{
+						float* line = rvb + e->apOffset[ap];
+						int len = e->apLen[ap], pos = e->apPos[ap];
+						float y = line[pos];
+						float out = -acc + y;
+						line[pos] = acc + y * 0.5f;
+						if (++pos >= len) pos = 0;
+						e->apPos[ap] = pos;
+						acc = out;
+					}
+					if (ch) wetR = acc; else wetL = acc;
+				}
+				/* Stereo width: 100 keeps the image, 0 collapses to mono. */
+				outL += (wetL * 0.5f + (wetL - wetR) * widthFactor) * e->reverbLevel;
+				outR += (wetR * 0.5f - (wetL - wetR) * widthFactor) * e->reverbLevel;
+			}
+
+			if (f->outputmode == TSF_STEREO_UNWEAVED) { buffer[i] = inL + outL; buffer[samples + i] = inR + outR; }
+			else if (f->outputmode == TSF_STEREO_INTERLEAVED) { buffer[i * 2] = inL + outL; buffer[i * 2 + 1] = inR + outR; }
+			else buffer[i] = inL + (outL + outR) * 0.5f;
+		}
 	}
+	e->preDelayPos = pdPos;
 }
 
 /* E6 master bus: the file-level master volume and pan (set by tsf_sysex),
@@ -3502,6 +3603,13 @@ TSFDEF void tsf_render_float(tsf* f, float* buffer, int samples, int flag_mixing
 	struct tsf_voice *v = f->voices, *vEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
 	if (samples <= 0) return;
 	if (!flag_mixing) TSF_MEMSET(buffer, 0, (f->outputmode == TSF_MONO ? 1 : 2) * sizeof(float) * (size_t)samples);
+	if (f->effects)
+	{
+		int busN = (samples < f->effects->busSize ? samples : f->effects->busSize);
+		TSF_MEMSET(f->effects->chorusBus, 0, sizeof(float) * (size_t)busN);
+		TSF_MEMSET(f->effects->reverbBusL, 0, sizeof(float) * (size_t)busN);
+		TSF_MEMSET(f->effects->reverbBusR, 0, sizeof(float) * (size_t)busN);
+	}
 	for (; v != vEnd; v++)
 		if (v->playingPreset != -1)
 			tsf_voice_render(f, v, buffer, samples);
@@ -3756,6 +3864,11 @@ TSFDEF int tsf_set_compat(tsf* f, int flags)
 		for (int i = 0; i < f->channels->channelNum; i++)
 			tsf_channel_apply_gaindb(f, i, tsf_channel_gaindb_from_cc(f, f->channels->channels[i].midiVolume, f->channels->channels[i].midiExpression));
 	return 1;
+}
+
+TSFDEF void tsf_lock_effects(tsf* f, int on)
+{
+	if (f) f->effectsLocked = (on != 0);
 }
 
 TSFDEF int tsf_set_file_master_transpose(tsf* f, int semitones)
@@ -4206,10 +4319,7 @@ TSFDEF int tsf_get_voice_count(tsf* f)
 	return tsf_active_voice_count(f);
 }
 
-/* GS reverb presets from Roland SC-88/88Pro documentation.
- * roomsize: comb feedback, damp: one-pole low-pass in feedback,
- * width: stereo width (0-100), level: output level.
- */
+/* GS reverb presets: roomsize, damp, width, level. */
 static const struct { float roomsize, damp, width, level; } gs_reverb_presets[8] =
 {
 	{ 0.2f,  0.0f,  50.0f,  0.9f },  /* 0: Room 1 */
@@ -4219,7 +4329,7 @@ static const struct { float roomsize, damp, width, level; } gs_reverb_presets[8]
 	{ 0.8f,  1.0f,  50.0f,  0.5f },  /* 4: Hall 2 */
 	{ 0.6f,  0.5f,  50.0f,  0.6f },  /* 5: Plate */
 	{ 0.5f,  0.3f,  50.0f,  0.7f },  /* 6: Delay */
-	{ 0.5f,  0.3f,  50.0f,  0.7f },  /* 7: Panning Delay (same as Delay, no separate width) */
+	{ 0.5f,  0.3f,  50.0f,  0.7f },  /* 7: Panning Delay */
 };
 
 /* GS chorus presets: nr_voices, level, speed_hz, depth_ms, type (0=sine, 1=square) */
@@ -4255,6 +4365,17 @@ TSFDEF int tsf_set_chorus_preset(tsf* f, int preset)
 		gs_chorus_presets[preset].speed,
 		gs_chorus_presets[preset].depth,
 		gs_chorus_presets[preset].type)) return 0;
+	return 1;
+}
+
+TSFDEF int tsf_set_reverb_predelay(tsf* f, float ms)
+{
+	struct tsf_effects* e;
+	if (!f) return 0;
+	if (ms < 0.0f) ms = 0.0f; else if (ms > 100.0f) ms = 100.0f;
+	e = (f->effects ? f->effects : tsf_effects_ensure(f));
+	if (!e) return 0;
+	e->preDelayMs = ms;
 	return 1;
 }
 
@@ -4409,9 +4530,37 @@ static int tsf_sysex_gs_dt1(tsf* f, const unsigned char* d, int n)
 				f->fileMasterPan = ((float)d[7] - 64.0f) / 63.0f;
 			return 1;
 		}
-		/* The effect macros (40 00 07 GS mode set, 40 01 xx reverb/chorus) are
-		 * E10; every other global parameter is acknowledged with no action. */
+		if (base == 0x07) { tsf_set_bank_mode(f, d[7] ? TSF_BANK_GS : TSF_BANK_GM); return 1; } /* GS mode set */
+		/* Every other global parameter is acknowledged with no action. */
 		return 1;
+	}
+
+	/* Effect macros: 40 01 <param> <data>. Roland does not publish the
+	 * internal reverb / chorus / delay values; the mappings to the bundled
+	 * GS preset tables are tuned approximations (see HARDENING.md). While
+	 * tsf_lock_effects is on, all of these are acknowledged and ignored;
+	 * CC91/CC93 sends are unaffected (they are CCs, not macros). */
+	if (a2 == 0x01)
+	{
+		int val = d[7];
+		if (f->effectsLocked) return 1;
+		switch (base)
+		{
+		case 0x3F: /* reverb effect: 00/07 off, 01-06 = GS reverb presets */
+			if (val >= 1 && val <= 6) tsf_set_reverb_preset(f, val - 1);
+			else if (val == 0 || val == 7) tsf_set_reverb_params(f, 0.0f, 0.0f, 0.0f, 0.0f);
+			return 1;
+		case 0x3C: tsf_set_reverb_predelay(f, (float)val); return 1; /* reverb pre-delay, 0-100 ms */
+		case 0x3A: /* chorus effect: 01-08 = GS chorus presets, 00 off */
+			if (val >= 1 && val <= 8) tsf_set_chorus_preset(f, val - 1);
+			else if (val == 0) tsf_set_chorus(f, 2, 0.0f, 0.6f, 4.0f, 0);
+			return 1;
+		case 0x35: /* delay / panning delay: no dedicated delay unit yet
+				 * (documented gap in HARDENING.md); acknowledged. */
+			return 1;
+		default:
+			return 1;
+		}
 	}
 
 	/* Part parameters: 40 1x <param>. The part nibble is the low nibble of a2.
@@ -4481,7 +4630,25 @@ static int tsf_sysex_xg(tsf* f, const unsigned char* d, int n)
 			if (base == 0x04) { f->fileMasterVolume = (float)d[6] / 127.0f; return 1; }
 			if (base == 0x06) { tsf_set_file_master_transpose(f, (int)d[6] - 0x40); return 1; }
 		}
-		if (a1 == 0x02 && a2 == 0x01) return 1; /* reverb / chorus type: E10 */
+		if (a1 == 0x02 && a2 == 0x01)
+		{
+			/* Reverb type (00: 0 Hall 1 Room 2 Stage 3 Plate) and chorus type
+			 * (20: 0 Chorus 1 Celeste 2 Flanger). Mapped to the nearest GS
+			 * presets (tuned approximation; Stage has no GS equivalent ->
+			 * Hall 2, Celeste -> Chorus 2). Ignored while effects are locked. */
+			if (f->effectsLocked) return 1;
+			if (base == 0x00 || base == 0x01)
+			{
+				static const int xg_reverb_to_gs[4] = { 3, 0, 4, 5 };
+				if (d[6] <= 3) tsf_set_reverb_preset(f, xg_reverb_to_gs[d[6]]);
+			}
+			else if (base == 0x20 || base == 0x21)
+			{
+				static const int xg_chorus_to_gs[4] = { 0, 1, 5, 0 };
+				if (d[6] <= 3) tsf_set_chorus_preset(f, xg_chorus_to_gs[d[6]]);
+			}
+			return 1;
+		}
 		return 1;
 	}
 

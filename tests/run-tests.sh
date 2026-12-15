@@ -156,6 +156,11 @@ echo "[extra] same-note retrigger and weighted voice stealing (E9)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_retrigger retrigger.c -lm
 /tmp/tsf_retrigger $SF2
 if san_ready /tmp/tsf_retrigger_san retrigger.c; then /tmp/tsf_retrigger_san $SF2; fi
+
+echo "[extra] effect buses: per-voice sends, Freeverb, pre-delay, GS/XG macros (E10)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_effects2 effects2.c -lm
+/tmp/tsf_effects2 $SF2
+if san_ready /tmp/tsf_effects2_san effects2.c; then /tmp/tsf_effects2_san $SF2; fi
 echo "[extra] lazy sample loading: bit-exact eager parity (memory + file mapping)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lazy lazy.c -lm
 /tmp/tsf_lazy $SF2
