@@ -512,7 +512,8 @@ static void gs_parts(tsf* f)
 		CHECK(tsf_channel_get_preset_bank(f, 0) == 8, "multi-byte: resolves bank 8");
 	}
 
-	/* Tone Modify (30-37): acknowledged, no action. */
+	/* Tone Modify (30-37): acknowledged (E12 now applies it as the absolute
+	 * GS value; the full behaviour is pinned in tests/gsnrpn.c). */
 	{
 		int v = { 0x40 };
 		CHECK(dt1(f, 1, 0x30, &v, 1) == 1, "40 11 30 (Tone Modify) acknowledged");
