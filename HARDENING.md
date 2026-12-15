@@ -345,6 +345,61 @@ other values are ~cc/127. `tests/levels.c` (16 checks) pins each curve at the
 clean half-scale anchor (12.04 / 18.06 / 6.02 dB), the CC7+CC11 additivity, the
 0.4 attenuation scale, the compat round-trip, and the GS part-level → CC7 routing.
 
+## Portamento per MIDI (E7)
+Portamento was previously "a latched CC65 that the note-on portamento flag
+(status 0xB8–0xBF) triggered", with `portamentoTimeMs = CC65 * 127` (CC65 = 127
+meant a 16.1 s glide) and a glide that only ever started from a currently
+sounding voice. It now follows MIDI 1.0:
+
+- **CC65 ≥ 64 is the portamento switch** (`portamentoOn`); CC65 < 64 turns it off.
+- **CC5 (MSB) + CC37 (LSB) are the 14-bit time** (`portamentoTime14`,
+  `(CC5 << 7) | CC37`). The time curve is exponential and monotonic:
+
+  `ms(t) = round(4000 * (2^(t / 16383) - 1))` for `t` = 0…16383
+  (documented anchors: `t` = 128 → 22 ms, 255 → 43 ms, 5120 (CC5 = 40) → 967 ms,
+  8192 → 1657 ms, 14080 (CC5 = 110) → 3257 ms, 16383 → 4000 ms),
+  `ms(0) = 0` and `ms(16383) = 4000` are exact endpoints.
+
+  This is the engine's own curve, chosen so the useful range (roughly 20 ms …
+  2 s) is spread over the CC5 range instead of bunched at the bottom. It is
+  **not** FluidSynth's curve and no FluidSynth parity is claimed for it; it was
+  not calibrated against a FluidSynth render.
+- **`t` = 0 means "no time of its own"**: a glide armed with it uses a
+  documented **100 ms** default, so CC65 = 127 with CC5 = CC37 = 0 can no longer
+  produce an absurd (16 s) glide.
+- **CC84 (portamento control)** names the source key of the **next** note-on,
+  used **once** whatever CC65 says, and is then cleared. Nothing has to be
+  sounding on that key: the glide then starts at the nominal pitch of the named
+  key, `(srcKey - key) * pitch_keytrack` cents of the new voice's region. When a
+  voice *is* sounding on that key on the same channel and preset, its real
+  (detuned) `pitchInputTimecents` is used instead — the pre-E7 behaviour, which
+  is now only the special case.
+- **CC65 on, no CC84**: the glide starts from the channel's previous note-on key
+  (`fromKey`), same source rule as above. A repeated key has nothing to glide to
+  and arms no glide state.
+- **Deprecated, still compiling**: `tsf_note_on_glissando` /
+  `tsf_channel_note_on_glissando` force a glide from the previous note whatever
+  CC65 says, using the current CC5/CC37 time (or 100 ms when that is 0). Their
+  header comments and the internal comment now say so; the stale "status
+  0xB8–0xBF portamento flag" comments are gone.
+- **CC121** resets the portamento switch (CC65 is inside the 64–69 pedal range it
+  zeroes) but keeps the tuned CC5/CC37 time and a pending CC84;
+  `tsf_reset_channels` (GM power-on) clears the switch, the time, and a pending
+  CC84.
+
+The default render is unchanged: portamento is off at power-on (CC65 = 0), so
+the committed baselines still match (`f47aab2025f11bf4` aarch64 gcc -O2, and
+`2b048a59a25847b3` at -O0). `tests/portamento.c` (47 checks, also run through
+the sanitizer lane) pins the curve (endpoints, monotonicity over all 16383
+values, CC37 finer than CC5), the CC65 switch threshold (63 off / 64 on), the
+prove-it-first cases (CC65 = 127 + CC5 = 40 now glides where the pre-E7 engine
+glided 0 samples; CC65 = 127 with CC5 = CC37 = 0 gives 100 ms instead of the
+16.1 s the old mapping produced), CC121 and power-on reset behaviour, CC84 one-
+shot/per-channel/own-key semantics, and the glide measured from the **rendered
+audio** (autocorrelation pitch of the onset, mid-glide and arrival windows:
+starts at key 55, rises monotonically, arrives within 0.6 semitone of key 72),
+with a negation proof that the same note without CC84 starts on its own key.
+
 ## Chorus and reverb
 - `ChorusEffectsSend` (generator 15) and `ReverbEffectsSend` (generator 16) are
   parsed, and `tsf_channel_set_reverb/set_chorus` plus CC91 / CC93 set per

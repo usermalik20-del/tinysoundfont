@@ -76,7 +76,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ✅ SF2 and SF3 (.sf3 with Ogg Vorbis)  
 ✅ Chorus + Reverb (GS preset compatible)  
 ✅ Key (poly) + channel pressure (CC25)  
-✅ Portamento / glide (glissando; per-MIDI CC65/CC5 time pending, E7)  
+✅ Portamento (CC65 switch, 14-bit CC5/CC37 time, CC84 portamento control)  
 ✅ Sostenuto pedal (CC66)  
 ✅ **Lazy sample loading** (metadata-only; sample bytes read on demand from caller-owned memory or an owned mmap — bit-identical to eager)  
 ✅ Pitch bend, mod wheel, channel pressure  
@@ -130,10 +130,28 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E16 — Truthful docs and vendor packaging**
+**Latest: E7 — Portamento per MIDI**  
+Portamento now follows MIDI 1.0 instead of the old "CC65 is a time" reading:
+CC65 ≥ 64 is the **portamento switch**, CC5 (MSB) + CC37 (LSB) are the **14-bit
+time**, and CC84 (portamento control) makes the **next** note-on glide from the
+key it names, once, whatever CC65 says — including the usual case where nothing
+is sounding on that key (the glide then starts at that key's nominal pitch).
+Time curve: `ms = round(4000 * (2^(t/16383) - 1))` for the 14-bit value `t`
+(monotonic; 0 → 0 ms, CC5 = 40 → 967 ms, 16383 → 4 s); `t` = 0 gives no time of
+its own, so a glide armed with it falls back to a documented **100 ms** default
+(it never becomes the 16 s the old `CC65 * 127 ms` mapping produced). `tsf_channel_note_on_glissando`
+/ `tsf_note_on_glissando` are **deprecated but still compile**: they force a
+glide from the previous note with the current CC5/CC37 time (or 100 ms), and the
+old "status 0xB8–0xBF portamento flag" is no longer a glide trigger. The default
+render is unchanged (CC65 = 0 at power-on), so the CI baselines stand;
+`tests/portamento.c` (47 checks) proves the glide from voice state and from the
+rendered pitch. No FluidSynth parity is claimed for the time curve.
+
+**Previous: E16 — Truthful docs and vendor packaging**
 Docs audited against the code and corrected: the lazy-loading bullet sat under
 "Not Supported (Yet)" while marked implemented (removed — the checklist line is
-the truth); portamento lines now say per-MIDI CC65/CC5 time is pending (E7);
+the truth); portamento lines now say per-MIDI CC65/CC5 time is pending (E7 —
+implemented by the entry above, which also updates the checklist line);
 the aftertouch line distinguishes key (poly) pressure (modulator source 10,
 127 at note-on, `tsf_channel_key_pressure` updates it) from channel pressure
 (CC25, source 13). `HARDENING.md` dropped its stale "poly (key) pressure is

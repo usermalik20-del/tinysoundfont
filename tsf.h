@@ -312,9 +312,9 @@ TSFDEF int tsf_set_max_voices(tsf* f, int max_voices);
 //   (tsf_note_on returns 0 if the allocation of a new voice failed, otherwise 1)
 //   (tsf_bank_note_on returns 0 if preset does not exist or allocation failed, otherwise 1)
 TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel);
-/* Like tsf_note_on but for a MIDI note-on with the portamento flag set
- * (status 0xB8-0xBF): glides from the channel's from-key (if any) using the
- * CC65 portamento time and becomes the new from-key. */
+/* DEPRECATED: Like tsf_note_on but forces a glide from the previous note
+ * using the current CC5/CC37 time (or 100 ms if that is 0). The MIDI
+ * portamento flag (status 0xB8-0xBF) is no longer the portamento trigger. */
 TSFDEF int tsf_note_on_glissando(tsf* f, int preset_index, int key, float vel);
 static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, int glissando);
 TSFDEF int tsf_bank_note_on(tsf* f, int bank, int preset_number, int key, float vel);
@@ -411,8 +411,9 @@ TSFDEF int tsf_channel_set_sustain(tsf* f, int channel, int flag_sustain);
 //   vel: velocity as a float between 0.0 (equal to note off) and 1.0 (full)
 //   (tsf_channel_note_on returns 0 on allocation failure of new voice, otherwise 1)
 TSFDEF int tsf_channel_note_on(tsf* f, int channel, int key, float vel);
-/* MIDI note-on with the portamento flag (status 0xB8-0xBF): glides from the
- * from-key using the CC65 portamento time. */
+/* DEPRECATED: MIDI note-on that forces a glide from the previous note using
+ * the current CC5/CC37 time (or 100 ms if that is 0). The portamento flag
+ * (status 0xB8-0xBF) is no longer the portamento trigger. */
 TSFDEF int tsf_channel_note_on_glissando(tsf* f, int channel, int key, float vel);
 TSFDEF void tsf_channel_note_off(tsf* f, int channel, int key);
 TSFDEF void tsf_channel_note_off_all(tsf* f, int channel); //end with sustain and release
@@ -848,8 +849,12 @@ struct tsf_channel
 {
 	unsigned short presetIndex, bank, pitchWheel, midiPan, midiVolume, midiExpression, midiRPN, midiData : 14, sustain : 1, sostenuto : 1;
 	float panOffset, gainDB, pitchRange, tuning, reverbSend, chorusSend;
-	int portamentoTimeMs; /* CC65, value * 127 ms; glides trigger via the note-on portamento flag */
-	int fromKey;          /* last note-on key of this channel (-1 = none) */
+	int portamentoTime14;   /* E7: 14-bit CC5(MSB)/CC37(LSB) portamento time, 0..16383 */
+	int portamentoTimeMs;   /* E7: exponential curve of portamentoTime14; 0 -> 100 ms default */
+	int fromKey;            /* last note-on key of this channel (-1 = none); portamento source when CC65 is on */
+	unsigned char portamentoOn;  /* E7: CC65 >= 64 turns portamento on */
+	unsigned char cc84Key;       /* E7: last CC84 (portamento control) source key */
+	unsigned char cc84Pending;   /* E7: the next note-on glides from cc84Key, once */
 	int nrpnMsb, nrpnLsb;
 	unsigned char bankMSB, bankLSB; /* E5: last CC0 / CC32 (0..127); consumed by program change */
 	unsigned char nrpnActive;
@@ -873,6 +878,19 @@ static float tsf_timecents2Secsf(float timecents) { return TSF_POWF(2.0f, timece
 static float tsf_cents2Hertz(float cents) { return 8.176f * TSF_POWF(2.0f, cents / 1200.0f); }
 static float tsf_decibelsToGain(float db) { return (db > -100.f ? TSF_POWF(10.0f, db * 0.05f) : 0); }
 static float tsf_gainToDecibels(float gain) { return (gain <= .00001f ? -100.f : (float)(20.0 * TSF_LOG10(gain))); }
+
+/* E7 portamento time curve: exponential, 0 ms at time=0 to about 4 s at
+ * time=16383. The curve is monotonic. */
+static int tsf_portamento_ms(int t14)
+{
+	if (t14 <= 0) return 0;
+	if (t14 >= 16383) return 4000;
+	/* ms = 4000 * (2^(t/16383) - 1) */
+	float x = (float)t14 / 16383.0f;
+	float ms = 4000.0f * (TSF_POWF(2.0f, x) - 1.0f);
+	return (int)(ms + 0.5f);
+}
+
 static float tsf_channel_gaindb_from_cc(tsf* f, unsigned short vol, unsigned short expr); /* E8 */
 static void tsf_channel_apply_gaindb(tsf* f, int channel, float newGainDB); /* E8 */
 
@@ -2030,7 +2048,8 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 
 		if (dynMod) tsf_voice_apply_modulators(f, v, 1);
 
-		// Portamento ramp: decay the offset to zero over the CC65 time.
+		// Portamento ramp: decay the pitch offset to zero over the glide time
+		// (armed at note-on from CC65 / CC84 / the deprecated glissando entry).
 		if (v->glideRemaining)
 		{
 			v->glideCents += v->glideRate * (float)blockSamples;
@@ -2622,7 +2641,7 @@ TSFDEF void tsf_reset_channels(tsf* f)
 		 * pedal-held notes are released */
 		tsf_channel_set_sustain(f, i, 0);
 		tsf_channel_set_sostenuto(f, i, 0);
-		c->portamentoTimeMs = 0;
+		c->portamentoTimeMs = 0; c->portamentoTime14 = 0; c->portamentoOn = 0; c->cc84Pending = 0; c->cc84Key = 0;
 		c->fromKey = -1;
 		c->midiRPN = 0xFFFF; c->nrpnMsb = c->nrpnLsb = 0; c->nrpnActive = 0; c->midiData = 0;
 		/* every other CC to its power-on value; per-key poly pressure to 0 */
@@ -2838,26 +2857,66 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 				voice->modChorusSend += vc->chorusSend;
 			}
 			f->channels->setupVoice(f, voice);
-			/* Portamento: glide from the from-key's nominal pitch to this note
-			 * when the note came in with the portamento flag, the channel
-			 * portamento switch is on and a CC65 time is set. */
-			if (glissando && vc && vc->fromKey >= 0 && vc->portamentoTimeMs > 0)
+			/* E7 portamento per MIDI. A note glides from a source key when
+			 *  (a) the channel portamento switch is on (CC65 >= 64): the source
+			 *      is the channel's previous note-on key (fromKey);
+			 *  (b) CC84 (portamento control) named a source key for this
+			 *      note-on: it is used once, whatever CC65 says;
+			 *  (c) the deprecated tsf_note_on_glissando forced a glide: (a)
+			 *      whatever CC65 says.
+			 * The time is the 14-bit CC5 (MSB) / CC37 (LSB) value through
+			 * tsf_portamento_ms(), or 100 ms when that value is 0.
+			 * The glide starts at the source key's pitch: the sounding source
+			 * voice when there is one (so its real, detuned pitch is used),
+			 * otherwise the nominal pitch the source key would have on this
+			 * voice. CC84 almost always names a key that is not sounding, so the
+			 * key fallback is the normal path there, not an error. */
 			{
-				struct tsf_voice *vSrc, *vSrcEnd;
-				vSrcEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
-				for (vSrc = f->voices; vSrc != vSrcEnd; vSrc++)
+				int srcKey = -1, timeMs = 0, wantGlide = 0;
+				if (glissando)
 				{
-					if (vSrc == voice) continue;
-					if (vSrc->playingPreset == preset_index && vSrc->playingChannel == voice->playingChannel &&
-						vSrc->playingKey == vc->fromKey && vSrc->ampenv.segment < TSF_SEGMENT_RELEASE)
+					wantGlide = 1;
+					if (vc) { srcKey = vc->fromKey; timeMs = vc->portamentoTimeMs; }
+				}
+				else if (vc && vc->cc84Pending)
+				{
+					wantGlide = 1;
+					srcKey = vc->cc84Key;
+					timeMs = vc->portamentoTimeMs;
+					vc->cc84Pending = 0; /* one shot: only ever the next note-on */
+				}
+				else if (vc && vc->portamentoOn)
+				{
+					wantGlide = 1;
+					srcKey = vc->fromKey;
+					timeMs = vc->portamentoTimeMs;
+				}
+				if (wantGlide && srcKey >= 0)
+				{
+					float startCents = 0.0f;
+					struct tsf_voice *vSrc, *vSrcEnd;
+					vSrcEnd = f->voices ? f->voices + f->voiceNum : TSF_NULL;
+					for (vSrc = f->voices; vSrc != vSrcEnd; vSrc++)
 					{
-						float startCents = (float)(vSrc->pitchInputTimecents - voice->pitchInputTimecents);
-						int total = (int)((float)vc->portamentoTimeMs * f->outSampleRate / 1000.0f);
+						if (vSrc == voice) continue;
+						if (vSrc->playingPreset == preset_index && vSrc->playingChannel == voice->playingChannel &&
+							vSrc->playingKey == srcKey && vSrc->ampenv.segment < TSF_SEGMENT_RELEASE)
+						{
+							startCents = (float)(vSrc->pitchInputTimecents - voice->pitchInputTimecents);
+							break;
+						}
+					}
+					if (vSrc == vSrcEnd)
+						startCents = (float)(srcKey - key) * (float)region->pitch_keytrack;
+					if (startCents != 0.0f)
+					{
+						int total;
+						if (timeMs <= 0) timeMs = 100; /* documented default when CC5/CC37 is 0 */
+						total = (int)((float)timeMs * f->outSampleRate / 1000.0f);
 						if (total < 1) total = 1;
 						voice->glideCents = startCents;
 						voice->glideRate = -startCents / (float)total;
 						voice->glideRemaining = total;
-						break;
 					}
 				}
 			}
@@ -3337,7 +3396,7 @@ static struct tsf_channel* tsf_channel_init(tsf* f, int channel)
 		c->midiRPN = 0xFFFF;
 		c->midiData = c->sustain = 0;
 		c->sostenuto = 0;
-		c->portamentoTimeMs = 0;
+		c->portamentoTimeMs = 0; c->portamentoTime14 = 0; c->portamentoOn = 0; c->cc84Pending = 0; c->cc84Key = 0;
 		c->fromKey = -1;
 		c->nrpnMsb = c->nrpnLsb = 0;
 		c->nrpnActive = 0;
@@ -3661,8 +3720,8 @@ TSFDEF int tsf_channel_note_on(tsf* f, int channel, int key, float vel)
 
 TSFDEF int tsf_channel_note_on_glissando(tsf* f, int channel, int key, float vel)
 {
-	/* MIDI note-on with the portamento flag (status 0xB8-0xBF). The note glides
-	 * from the channel's from-key when CC65 has given it a time. */
+	/* DEPRECATED: Forces a glide from the previous note using the current
+	 * CC5/CC37 time (or 100 ms if that is 0). The portamento flag is ignored. */
 	if (!f->channels || channel < 0 || channel >= f->channels->channelNum) return 1;
 	f->channels->activeChannel = channel;
 	if (!vel)
@@ -3748,7 +3807,13 @@ TSFDEF int tsf_channel_midi_control(tsf* f, int channel, int controller, int con
 		case  99 /*NRPN_MSB*/        : c->nrpnMsb = (unsigned char)control_value; c->nrpnActive = 1; c->midiRPN = 0xFFFF; return 1;
 		case  98 /*NRPN_LSB*/        : c->nrpnLsb = (unsigned char)control_value; c->nrpnActive = 1; c->midiRPN = 0xFFFF; return 1;
 		case  64 /*SUSTAIN*/         : tsf_channel_set_sustain(f, channel, (int)(control_value >= 64)); return 1;
-		case  65 /*PORTAMENTO_TIME*/ : c->cc[65] = (unsigned char)control_value; c->portamentoTimeMs = control_value * 127; return 1;
+		/* E7 portamento, per MIDI 1.0: CC65 >= 64 is the portamento switch,
+		 * CC5 (MSB) + CC37 (LSB) are the 14-bit time (c->cc[] is already
+		 * updated above), CC84 names the source key of the next note-on. */
+		case   5 /*PORTAMENTO_TIME_MSB*/ : c->portamentoTime14 = (c->portamentoTime14 & 0x7F)   | (control_value << 7); c->portamentoTimeMs = tsf_portamento_ms(c->portamentoTime14); return 1;
+		case  37 /*PORTAMENTO_TIME_LSB*/ : c->portamentoTime14 = (c->portamentoTime14 & 0x3F80) |  control_value;       c->portamentoTimeMs = tsf_portamento_ms(c->portamentoTime14); return 1;
+		case  65 /*PORTAMENTO_SWITCH*/   : c->portamentoOn = (unsigned char)(control_value >= 64); return 1;
+		case  84 /*PORTAMENTO_CONTROL*/  : c->cc84Key = (unsigned char)control_value; c->cc84Pending = 1; return 1;
 		case  66 /*SOSTENUTO*/       : tsf_channel_set_sostenuto(f, channel, (int)(control_value >= 64)); return 1;
 		case  91 /*REVERB_SEND*/     : tsf_channel_set_reverb(f, channel, control_value / 127.0f); return 1;
 		case  93 /*CHORUS_SEND*/     : tsf_channel_set_chorus(f, channel, control_value / 127.0f); return 1;
@@ -3761,14 +3826,18 @@ TSFDEF int tsf_channel_midi_control(tsf* f, int channel, int controller, int con
 			 *  CC11 (->127), CC64-69 (pedals off, releasing pedal-held notes),
 			 *  RPN/NRPN selection (->null).
 			 *  Keep: program, bank, CC7, CC10, CC91-95, CC70-79, pitch-bend
-			 *  range, fine + coarse tuning, key shift. */
+			 *  range, fine + coarse tuning, key shift, portamento time
+			 *  (CC5/CC37) and a pending CC84 source key. */
 			{ int j;
 			c->cc[1] = 0;
 			c->chanPressure = 0;
 			for (j = 0; j < 128; j++) c->keyPressure[j] = 0;  /* poly pressure */
 			c->midiExpression = 16383;                        /* CC11 -> 127 (full) */
-			for (j = 64; j <= 69; j++) c->cc[j] = 0;         /* pedals off */
-			c->portamentoTimeMs = 0;                          /* CC65 is in the CC64-69 range */
+			for (j = 64; j <= 69; j++) c->cc[j] = 0;         /* pedals off (CC65 = portamento off) */
+			/* E7: RP-015 resets the portamento switch (CC65, in the 64-69
+			 * range above) but not the portamento time (CC5/CC37), so the
+			 * tuned time and the pending CC84 source survive CC121. */
+			c->portamentoOn = 0;
 			c->midiRPN = 0xFFFF; c->nrpnMsb = c->nrpnLsb = 0; /* RPN/NRPN -> null */
 			c->nrpnActive = 0; c->midiData = 0;
 			tsf_channel_set_pitchwheel(f, channel, 8192);     /* pitch bend centre */
