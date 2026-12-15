@@ -32,10 +32,17 @@ static int checks = 0, failures = 0;
 #define SR 44100
 #define FRAMES 256
 #define RENDER_SECS 4
-#define ABFRAMES (SR * RENDER_SECS)
+/* A whole number of render blocks: ABFRAMES must be a multiple of FRAMES or the
+ * last tsf_render_float() writes past the end of the buffer (ASan caught that
+ * in CI: SR * 4 = 176400 is not a multiple of 256). */
+#define ABFRAMES (((SR * RENDER_SECS) / FRAMES) * FRAMES)
 
-static float audiobuf[ABFRAMES]; /* mono render of RENDER_SECS at SR */
+static float audiobuf[ABFRAMES]; /* mono render of ~RENDER_SECS at SR */
 static float scratch[FRAMES];
+
+/* Compile-time guard for the overflow above: fails to compile if ABFRAMES ever
+ * stops being a whole number of FRAMES-sized render blocks. */
+typedef char portamento_abframes_is_whole_blocks[((ABFRAMES % FRAMES) == 0) ? 1 : -1];
 
 /* Release every voice and put the channels back to GM power-on state, so each
  * case starts from CC65 = 0, CC5 = CC37 = 0 and no pending CC84. */
