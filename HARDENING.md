@@ -304,9 +304,10 @@ ignored, matching FluidSynth).
   (`0`→idx 9, `1–9`→idx n−1, `A–F`→idx n): `00`→CC0 (bank MSB), `01`→program
   change, `15`→Use-for-Rhythm-Part (1/2 = drum: sets the drum flag + program 0),
   `16`→part key shift (file part transpose, ±24), `19`→CC7, `1C`→CC10,
-  `21`→CC93, `22`→CC91. `30–37` (Tone Modify 1–8) are acknowledged, no action
-  (E12 targets). Multiple data bytes write **consecutive addresses** on the
-  same part.
+  `21`→CC93, `22`→CC91. `30–37` (Tone Modify 1–8) are now applied as the
+  absolute GS values (E12 — see **GS Tone Modify and drum NRPN** below;
+  0x0E–0x72, 0x40 = 0). Multiple data bytes write **consecutive addresses**
+  on the same part.
   - **The pre-E6 part-nibble bug is fixed:** nibble `0xA` now targets channel
     11 (idx 10), not channel 16, and the rhythm-part address now acts at all.
 
@@ -340,10 +341,54 @@ note-off always matches on the received key.
   fine tuning (live re-pitch) / coarse tuning, MIDI-Tuning-Standard out-of-
   scope, GS Reset / Mode Off / SC-88, GS master volume / key shift (±24 clamp) /
   pan (measured vs the centred baseline), the part-nibble map, part program /
-  bank / level / pan / sends, multi-byte writes, Tone-Modify no-op, drum-channel
+  bank / level / pan / sends, multi-byte writes, Tone-Modify acknowledgement
+  (applied since E12), drum-channel
   transpose exclusion, the GS and XG mode gates, XG System On, XG master volume
   / transpose, XG part bank / program / mode / note shift / level / pan / sends,
   and the XG MSB-127 drum rule.
+
+## GS Tone Modify and drum NRPN (E12)
+Roland "Tone Modify" and the drum-voice NRPNs are interpreted (FluidSynth only
+handles the SoundFont NRPN, MSB 120, and ignores these — this is beyond
+FluidSynth). Both Tone Modify forms write the **same** per-channel state, so
+NRPN and SysEx stay consistent.
+
+- **State** (per `struct tsf_channel`, zeroed on init and cleared by
+  `tsf_reset_channels`): `toneMod` (vibrato rate/depth/delay, TVF cutoff /
+  resonance, attack / decay / release scale) and `drumNrpn[128]`
+  (pitch, level dB, pan, reverb send, chorus send, per key).
+- **NRPN selection** (in `tsf_channel_midi_control`): RPN (CC100/101) and NRPN
+  (CC99/98) are **mutually exclusive** — selecting one clears the other. NRPN
+  **null** (127/127) clears the selection immediately; CC121 clears NRPN as
+  before. Data entries (CC70/CC71) are 7-bit **relative** values, 0x40 = no
+  change.
+- **Tone Modify NRPN** — MSB 01, LSB: 08 vibrato rate, 09 vibrato depth, 0A
+  vibrato delay, 20 TVF cutoff, 21 TVF resonance, 63 attack, 64 decay, 66
+  release. **GS SysEx absolute form** — `40 1x 30–37` (vib rate, vib depth,
+  cutoff, resonance, attack, decay, release, vib delay), 0x0E–0x72 with 0x40 = 0
+  and the range clamped. Both land on the same `toneMod` fields.
+- **Application at note-on** (all channels): the envelope times are scaled by
+  the attack/decay/release scales before `tsf_voice_envelope_setup`; TVF
+  cutoff / resonance fold into the per-voice lowpass setup; vibrato rate /
+  depth / delay adjust the vibrato LFO and `modVibLfoToPitch`. The exact
+  cent-scale ranges are starting values to tune by ear (the GS spec does not
+  publish the internal units).
+- **Drum NRPN** — MSB 18 (24) pitch coarse (semitones), 1A (26) level, 1C (28)
+  pan, 1D (29) reverb send, 1E (30) chorus send; **LSB = the drum key**. Stored
+  per channel and per key, applied **only on drum channels** at note-on. Pitch
+  adds to `modPitchCents`; level adds to `noteGainDB`; reverb / chorus sends add
+  to the per-voice sends; **pan** is added to `voice->modPan` so it flows through
+  `tsf_channel_setup_voice` (the channel note-on path — the path the app and
+  MIDI files use); the direct-note path is left unchanged.
+- With **no** NRPN / Tone Modify sent, the state is zero and the render is
+  bit-identical (`f47aab2025f11bf4` O2 / `ca3c62f05681f7a9` O0 unchanged).
+
+Measured behaviour (`tests/gsnrpn.c`, 14 checks, `[7c]` lane): Tone Modify
+cutoff (NRPN relative + GS SysEx absolute) darkens the note, a +4/−4 relative
+round-trip returns to the stock hash, NRPN null makes the following data entry a
+no-op, RPN selection clears the NRPN selection, and drum level / pitch / pan /
+reverb-send each act on the target key **only** (per-key isolation), with
+`tsf_reset_channels` clearing the Tone Modify state.
 
 ## Level curves (E8)
 By default the engine uses the SF2 / FluidSynth perceptual level curves (this

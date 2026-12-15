@@ -46,6 +46,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 - **Portamento glide** — slide between notes (glissando ramp; per-MIDI CC65/CC5 time is E7)
 - **Sostenuto pedal** — hold bass notes while playing melody over them
 - **Pitch bend, mod wheel, channel pressure** — all standard MIDI controls work
+- **GS Tone Modify + drum NRPNs** — vibrato/cutoff/resonance/envelope tweaks (NRPN relative or `40 1x 30–37` SysEx) and per-drum-note pitch/level/pan/effect sends
 
 ### 📱 Built for Mobile
 - **PCM16 storage** — keeps samples in original 16-bit format, uses **half the memory** of other engines. A 4 GB SoundFont needs ~2 GB RAM, not 5 GB.
@@ -95,7 +96,6 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ## Not Supported (Yet)
 
 - MIDI Tuning Standard (microtonal)
-- GS Tone Modify 1–8 (`40 1x 30–37`) — acknowledged, no action (E12)
 - Dedicated GS delay / panning-delay unit (`40 01 35`) — acknowledged, no unit
   yet (documented in `HARDENING.md`)
 
@@ -132,7 +132,26 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E13 — Output limiter (stereo-linked peak limiter, off by default)**  
+**Latest: E12 — GS Tone Modify + drum NRPNs (beyond FluidSynth)**  
+FluidSynth only interprets the SoundFont NRPN (MSB 120); GS NRPNs are ignored
+there, so this is fork-only. The Roland **Tone Modify** parameters are now
+reachable two ways, both writing the same per-channel state and both applied at
+note-on: the **NRPN relative form** (MSB 01, LSB 08/09/0A vibrato rate/depth/
+delay, 20/21 TVF cutoff/resonance, 63/64/66 attack/decay/release — 7-bit values,
+0x40 = no change) and the **GS SysEx absolute form** (`40 1x 30–37`, 0x0E–0x72,
+0x40 = 0). Cutoff/resonance fold into the per-voice lowpass, the envelope times
+are scaled, and the vibrato LFO rate/depth/delay are adjusted. **Drum NRPNs**
+(MSB 18 pitch coarse / 1A level / 1C pan / 1D reverb send / 1E chorus send,
+LSB = the drum key) are stored **per channel and per key** and applied at
+note-on on drum channels only. RPN (CC100/101) and NRPN (CC99/98) are mutually
+exclusive, NRPN null (127/127) clears the selection, and CC121 clears NRPN as
+before. With no NRPN/Tone Modify sent the render is bit-identical
+(`f47aab2025f11bf4` O2 / `ca3c62f05681f7a9` O0 unchanged). `tests/gsnrpn.c`
+(14 checks, `[7c]` lane) covers the relative + absolute cutoff, a +4/-4
+round-trip, the NRPN-null no-op, RPN/NRPN exclusivity, drum level/pitch/pan/
+reverb-send, per-key isolation and reset-clears-state.
+
+**Previous: E13 — Output limiter (stereo-linked peak limiter, off by default)**  
 `tsf_set_limiter(f, enabled, threshold_db)` adds a peak limiter as the final
 output stage: one gain from `max(|L|, |R|)` (mono: the single sample), applied
 to both channels after the effects and after the master bus, so the render

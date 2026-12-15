@@ -985,6 +985,14 @@ struct tsf_channel
 	int filePartTranspose;   /* E6: GS 40 1x 16 / XG 02 nn 08 (melodic only), semitones -24..+24, default 0 */
 	float userGain;          /* E4: app master-gain multiplier for this channel, default 1.0 */
 	unsigned char important; /* E9: "important" channel flag (tsf_channel_set_important); adds the overflow.important score to its voices */
+	struct {
+		float vibRateCents, vibDepthCents, vibDelayCents, cutoffCents, resonanceDB, attackScale, decayScale, releaseScale;
+	} toneMod;
+	struct {
+		int pitch;
+		float levelDB, pan, reverbSend, chorusSend;
+		unsigned char active;
+	} drumNrpn[128];
 };
 
 struct tsf_channels
@@ -2951,6 +2959,9 @@ TSFDEF void tsf_reset_channels(tsf* f)
 		c->portamentoTimeMs = 0; c->portamentoTime14 = 0; c->portamentoOn = 0; c->cc84Pending = 0; c->cc84Key = 0;
 		c->fromKey = -1;
 		c->midiRPN = 0xFFFF; c->nrpnMsb = c->nrpnLsb = 0; c->nrpnActive = 0; c->midiData = 0;
+		memset(&c->toneMod, 0, sizeof(c->toneMod));
+		c->toneMod.attackScale = c->toneMod.decayScale = c->toneMod.releaseScale = 1.0f;
+		memset(c->drumNrpn, 0, sizeof(c->drumNrpn));
 		/* every other CC to its power-on value; per-key poly pressure to 0 */
 		for (j = 0; j < 128; j++) { c->cc[j] = 0; c->keyPressure[j] = 0; }
 		c->cc[7] = 100; c->cc[10] = 64; c->cc[11] = 127;
@@ -3201,6 +3212,21 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 			{
 				voice->modReverbSend += vc->reverbSend;
 				voice->modChorusSend += vc->chorusSend;
+				voice->modVibLfoToPitch += vc->toneMod.vibDepthCents;
+
+				// E12 Drum NRPNs: apply per-key offsets if on drum channel.
+				if (vc->drumFlag)
+				{
+					int k = key;
+					if (k >= 0 && k < 128 && vc->drumNrpn[k].active)
+					{
+						voice->modPitchCents += (float)vc->drumNrpn[k].pitch * 100.0f;
+						voice->noteGainDB += vc->drumNrpn[k].levelDB;
+						voice->modReverbSend += vc->drumNrpn[k].reverbSend;
+						voice->modChorusSend += vc->drumNrpn[k].chorusSend;
+						voice->modPan += vc->drumNrpn[k].pan; /* channel path: flows into tsf_channel_setup_voice */
+					}
+				}
 			}
 			f->channels->setupVoice(f, voice);
 			/* E7 portamento per MIDI. A note glides from a source key when
@@ -3295,6 +3321,11 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		{
 			struct tsf_envelope aenv = region->ampenv;
 			struct tsf_envelope menv = region->modenv;
+			if (f->channels)
+			{
+				struct tsf_channel* vc = tsf_voice_mod_channel(f, voice);
+				if (vc) { aenv.attack *= vc->toneMod.attackScale; aenv.decay *= vc->toneMod.decayScale; aenv.release *= vc->toneMod.releaseScale; }
+			}
 			if (voice->modVolEnvDelay)   aenv.delay   += (voice->modVolEnvDelay   < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modVolEnvDelay));
 			if (voice->modVolEnvAttack)  aenv.attack  += (voice->modVolEnvAttack  < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modVolEnvAttack));
 			if (voice->modVolEnvHold)    aenv.hold    += (region->ampenv.keynumToHold  ? voice->modVolEnvHold  : (voice->modVolEnvHold  < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modVolEnvHold)));
@@ -3316,17 +3347,26 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		}
 
 		// Setup lowpass filter.
-		lowpassFc = (region->initialFilterFc + voice->modFilterFc <= 13500 ? tsf_cents2Hertz((float)(region->initialFilterFc + voice->modFilterFc)) : 1.0f);
-		if (lowpassFc != 1.0f) lowpassFc /= f->outSampleRate;
-		lowpassFilterQDB = (region->initialFilterQ + voice->modFilterQ) / 10.0f;
-		voice->lowpass.QInv = 1.0 / TSF_POW(10.0, (lowpassFilterQDB / 20.0));
-		voice->lowpass.z1 = voice->lowpass.z2 = 0;
-		voice->lowpass.active = TSF_FALSE;
-		voice->lowpass.rampRemaining = voice->lowpass.rampTotal = 0;
-		if (lowpassFc < 0.499f)
 		{
-			voice->lowpass.active = TSF_TRUE;
-			tsf_voice_lowpass_setup(&voice->lowpass, lowpassFc);
+			float cutoffCents = (float)(region->initialFilterFc + voice->modFilterFc);
+			float resDB = (region->initialFilterQ + voice->modFilterQ) / 10.0f;
+			if (f->channels)
+			{
+				struct tsf_channel* vc = tsf_voice_mod_channel(f, voice);
+				if (vc) { cutoffCents += vc->toneMod.cutoffCents; resDB += vc->toneMod.resonanceDB; }
+			}
+			lowpassFc = (cutoffCents <= 13500 ? tsf_cents2Hertz(cutoffCents) : 1.0f);
+			if (lowpassFc != 1.0f) lowpassFc /= f->outSampleRate;
+			lowpassFilterQDB = resDB;
+			voice->lowpass.QInv = 1.0 / TSF_POW(10.0, (lowpassFilterQDB / 20.0));
+			voice->lowpass.z1 = voice->lowpass.z2 = 0;
+			voice->lowpass.active = TSF_FALSE;
+			voice->lowpass.rampRemaining = voice->lowpass.rampTotal = 0;
+			if (lowpassFc < 0.499f)
+			{
+				voice->lowpass.active = TSF_TRUE;
+				tsf_voice_lowpass_setup(&voice->lowpass, lowpassFc);
+			}
 		}
 
 		// Setup LFO filters, applying the note-on modulator contributions
@@ -3334,6 +3374,11 @@ static int tsf_note_on_internal(tsf* f, int preset_index, int key, float vel, in
 		{
 			float dm = region->delayModLFO, dv = region->delayVibLFO;
 			int fm = region->freqModLFO, fv = region->freqVibLFO;
+			if (f->channels)
+			{
+				struct tsf_channel* vc = tsf_voice_mod_channel(f, voice);
+				if (vc) { fv += (int)vc->toneMod.vibRateCents; dv += vc->toneMod.vibDelayCents / 1000.0f; }
+			}
 			if (voice->modLfoDelayMod) { dm += (voice->modLfoDelayMod < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modLfoDelayMod)); }
 			if (voice->modLfoDelayVib) { dv += (voice->modLfoDelayVib < -11950.0f ? 0.0f : tsf_timecents2Secsf(voice->modLfoDelayVib)); }
 			fm += (int)voice->modLfoFreqMod;
@@ -3992,6 +4037,9 @@ static struct tsf_channel* tsf_channel_init(tsf* f, int channel)
 		c->chanPressure = 0;
 		c->drumFlag = (i == 9);  /* channel 10 (index 9) is the drum channel by default */
 		c->important = 0;        /* E9: not important until tsf_channel_set_important */
+		memset(&c->toneMod, 0, sizeof(c->toneMod));
+		c->toneMod.attackScale = c->toneMod.decayScale = c->toneMod.releaseScale = 1.0f;
+		memset(c->drumNrpn, 0, sizeof(c->drumNrpn));
 		{ int j; for (j = 0; j < 128; j++) { c->cc[j] = 0; c->keyPressure[j] = 0; } }
 		c->cc[7] = 100; c->cc[10] = 64; c->cc[11] = 127;  /* GM power-on CC values */
 	}
@@ -4385,10 +4433,10 @@ TSFDEF int tsf_channel_midi_control(tsf* f, int channel, int controller, int con
 		case  38 /*DATA_ENTRY_LSB*/  : c->midiData       = (unsigned short)((c->midiData       & 0x3F80) |  control_value);       goto TCMC_SET_DATA;
 		case   0 /*BANK_SELECT_MSB*/ : c->bankMSB = (unsigned char)control_value; c->bank = (unsigned short)(0x8000 | control_value); return 1; //bank select MSB alone acts like LSB
 		case  32 /*BANK_SELECT_LSB*/ : c->bankLSB = (unsigned char)control_value; c->bank = (unsigned short)((c->bank & 0x8000 ? ((c->bank & 0x7F) << 7) : 0) | control_value); return 1;
-		case 101 /*RPN_MSB*/         : c->midiRPN = (unsigned short)(((c->midiRPN == 0xFFFF ? 0 : c->midiRPN) & 0x7F  ) | (control_value << 7)); return 1;
-		case 100 /*RPN_LSB*/         : c->midiRPN = (unsigned short)(((c->midiRPN == 0xFFFF ? 0 : c->midiRPN) & 0x3F80) |  control_value); return 1;
-		case  99 /*NRPN_MSB*/        : c->nrpnMsb = (unsigned char)control_value; c->nrpnActive = 1; c->midiRPN = 0xFFFF; return 1;
-		case  98 /*NRPN_LSB*/        : c->nrpnLsb = (unsigned char)control_value; c->nrpnActive = 1; c->midiRPN = 0xFFFF; return 1;
+		case 101 /*RPN_MSB*/         : c->midiRPN = (unsigned short)(((c->midiRPN == 0xFFFF ? 0 : c->midiRPN) & 0x7F  ) | (control_value << 7)); c->nrpnActive = 0; return 1;
+		case 100 /*RPN_LSB*/         : c->midiRPN = (unsigned short)(((c->midiRPN == 0xFFFF ? 0 : c->midiRPN) & 0x3F80) |  control_value); c->nrpnActive = 0; return 1;
+		case  99 /*NRPN_MSB*/        : c->nrpnMsb = (unsigned char)control_value; c->nrpnActive = 1; c->midiRPN = 0xFFFF; if (c->nrpnMsb == 127 && c->nrpnLsb == 127) c->nrpnActive = 0; return 1;
+		case  98 /*NRPN_LSB*/        : c->nrpnLsb = (unsigned char)control_value; c->nrpnActive = 1; c->midiRPN = 0xFFFF; if (c->nrpnMsb == 127 && c->nrpnLsb == 127) c->nrpnActive = 0; return 1;
 		case  64 /*SUSTAIN*/         : tsf_channel_set_sustain(f, channel, (int)(control_value >= 64)); return 1;
 		/* E7 portamento, per MIDI 1.0: CC65 >= 64 is the portamento switch,
 		 * CC5 (MSB) + CC37 (LSB) are the 14-bit time (c->cc[] is already
@@ -4441,6 +4489,40 @@ TCMC_SET_PAN:
 	tsf_channel_set_pan(f, channel, c->midiPan / 16383.0f);
 	return 1;
 TCMC_SET_DATA:
+	if (c->nrpnActive)
+	{
+		int val = c->midiData >> 7;
+		if (c->nrpnMsb == 0x01)
+		{
+			float delta = (float)(val - 0x40);
+			switch (c->nrpnLsb)
+			{
+				case 0x08: c->toneMod.vibRateCents += delta * (2400.0f / 64.0f); break;
+				case 0x09: c->toneMod.vibDepthCents += delta * (50.0f / 64.0f); break;
+				case 0x0A: c->toneMod.vibDelayCents += delta * (1000.0f / 64.0f); break;
+				case 0x20: c->toneMod.cutoffCents += delta * (4800.0f / 64.0f); break;
+				case 0x21: c->toneMod.resonanceDB += delta * (12.0f / 64.0f); break;
+				case 0x63: c->toneMod.attackScale *= TSF_POWF(2.0f, delta / 25.0f); break;
+				case 0x64: c->toneMod.decayScale *= TSF_POWF(2.0f, delta / 25.0f); break;
+				case 0x66: c->toneMod.releaseScale *= TSF_POWF(2.0f, delta / 25.0f); break;
+			}
+		}
+		else
+		{
+			int k = c->nrpnLsb;
+			if (k >= 0 && k < 128)
+			{
+				int msb = c->nrpnMsb;
+				float delta = (float)(val - 0x40);
+				if (msb == 0x18) { c->drumNrpn[k].pitch = (int)delta; c->drumNrpn[k].active = 1; }
+				else if (msb == 0x1A) { c->drumNrpn[k].levelDB = delta * (12.0f / 64.0f); c->drumNrpn[k].active = 1; }
+				else if (msb == 0x1C) { c->drumNrpn[k].pan = delta / 64.0f; c->drumNrpn[k].active = 1; }
+				else if (msb == 0x1D) { c->drumNrpn[k].reverbSend = delta / 64.0f; c->drumNrpn[k].active = 1; }
+				else if (msb == 0x1E) { c->drumNrpn[k].chorusSend = delta / 64.0f; c->drumNrpn[k].active = 1; }
+			}
+		}
+		return 1;
+	}
 	if      (c->midiRPN == 0) tsf_channel_set_pitchrange(f, channel, (c->midiData >> 7) + 0.01f * (c->midiData & 0x7F));
 	else if (c->midiRPN == 1) tsf_channel_set_tuning(f, channel, (int)c->tuning + ((float)c->midiData - 8192.0f) / 8192.0f); //fine tune
 	else if (c->midiRPN == 2 && controller == 6) tsf_channel_set_tuning(f, channel, ((float)control_value - 64.0f) + (c->tuning - (int)c->tuning)); //coarse tune
@@ -4901,7 +4983,26 @@ static int tsf_sysex_gs_dt1(tsf* f, const unsigned char* d, int n)
 			case 0x22: tsf_channel_midi_control(f, ch, 91, val); break;  /* reverb send = CC91 */
 			case 0x30: case 0x31: case 0x32: case 0x33:
 			case 0x34: case 0x35: case 0x36: case 0x37:
-				break; /* Tone Modify 1-8: E12 targets, tracked later */
+				{
+					struct tsf_channel* c = tsf_channel_init(f, ch);
+					if (c)
+					{
+						int v = val; if (v < 0x0E) v = 0x0E; else if (v > 0x72) v = 0x72;
+						float delta = (float)(v - 0x40);
+						switch (param)
+						{
+							case 0x30: c->toneMod.vibRateCents = delta * (2400.0f / 64.0f); break;
+							case 0x31: c->toneMod.vibDepthCents = delta * (50.0f / 64.0f); break;
+							case 0x32: c->toneMod.cutoffCents = delta * (4800.0f / 64.0f); break;
+							case 0x33: c->toneMod.resonanceDB = delta * (12.0f / 64.0f); break;
+							case 0x34: c->toneMod.attackScale = TSF_POWF(2.0f, delta / 25.0f); break;
+							case 0x35: c->toneMod.decayScale = TSF_POWF(2.0f, delta / 25.0f); break;
+							case 0x36: c->toneMod.releaseScale = TSF_POWF(2.0f, delta / 25.0f); break;
+							case 0x37: c->toneMod.vibDelayCents = delta * (1000.0f / 64.0f); break;
+						}
+					}
+					break;
+				}
 			default:
 				break; /* unhandled part param: acknowledged */
 			}
