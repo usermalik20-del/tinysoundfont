@@ -88,6 +88,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ✅ Catmull-Rom interpolation (sounds better than linear)  
 ✅ Mono / stereo / unweaved stereo output  
 ✅ Output limiter (`tsf_set_limiter`, stereo-linked peak limiter, off by default)  
+✅ Render loop measured and tuned for ARM (E15: 19 % faster, bit-identical output; `tests/perf.c`)  
 ✅ Single header, C99, no dependencies  
 ✅ Custom allocators supported  
 
@@ -132,7 +133,25 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E14 — Zero-copy sample loading (public API for the mapped-lazy design)**  
+**Latest: E15 — Render performance on ARM, measured first**  
+`tests/perf.c` (new `[extra] perf` lane) times one 512-frame block at 48 kHz
+stereo with 32, 64 and 128 voices, dry and wet, as the minimum of 5x50 blocks,
+and prints the audio hash of each row. On the SO-51A (Snapdragon 888) the stock
+16-bit render cost 353 / 705 / 1410 us per block (dry, 32/64/128 voices =
+3.3 / 6.6 / 13.2 % of one core) and 453 / 851 / 1647 us wet. Three edits in
+`tsf.h` — the PCM16 conversion as a multiply by the exact reciprocal
+`1.0/32767.0` (bit-identical for all 65536 sample values, enumerated by the
+test), the effect-bus pointer/bound/index hoisted out of the per-sample loop,
+and `always_inline` on the four per-sample interpolation/filter helpers — bring
+that to 286 / 572 / 1143 us (-19 % dry, -17 % wet) with 32 % fewer instructions
+(callgrind). Nothing in the render arithmetic is reordered, so the audio is
+unchanged: `f47aab2025f11bf4` (gcc -O2), `ca3c62f05681f7a9` (clang -O2) and
+`2b048a59a25847b3` (gcc -O0) still match, and the six perf-lane hashes are
+byte-identical to the pre-E15 header. `simpleperf` cannot sample on an
+untrusted app (`perf_event_open` refused), so the hotspot came from callgrind
+counts plus wall clock; details, the full table and the missing low-end device
+measurement are in HARDENING.md.
+**Previous: E14 — Zero-copy sample loading (public API for the mapped-lazy design)**  
 The mapped-memory lazy loader already kept sample bytes in caller-owned
 memory with no decode buffer; this package adds the three public APIs an
 application needs to drive it (KANTA's mmap wrapper is the target user):
