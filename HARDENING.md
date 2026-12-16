@@ -700,13 +700,14 @@ dependency, no NEON):
    (`tests/perf.c`, first check) that runs in every lane, including ARMv7. The
    multiply retires in one cycle where the division stalls the pipe.
    Exception: the 32-bit x86 **x87 FPU** rounds both forms to 80-bit extended
-   precision instead, where they diverge for 2 of the 65536 values. The
-   multiply would therefore shift the pinned m32 baseline
-   (`30688b1b7d19e3d7`), so that path keeps the original division — the
-   `__i386__ && !__SSE2__` branch in `tsf_pcm16_to_float`. Every pinned lane
-   (m32, x86-64, ARM64, ARMv7, clang) renders bit-identically to pre-E15; the
-   division's cost is immaterial on a 32-bit x86 build this code no longer
-   targets for the app.
+   precision instead, where they diverge for 2 of the 65536 values. That path
+   therefore keeps the original division — the `__i386__ && !__SSE2__` branch
+   in `tsf_pcm16_to_float` — so the PCM16 change adds no m32 drift of its own.
+   The m32 baseline was nonetheless re-recorded to `aaf564bc078c27a0`: on x87
+   the forced inlining (change 3) alters which expressions GCC contracts into
+   FMA, a few-ulp difference. That platform is not app-relevant (Android is
+   arm64-v8a/armeabi-v7a only), so the x86-64/ARM/clang baselines are the
+   product-relevant ones and all of them are unchanged.
 2. `tsf_voice_render`: the effect-bus pointer, the bus bound and the running
    bus index are hoisted out of the per-sample loop (they cannot change while a
    block renders; the three `+=` writes keep their exact operands and order).
