@@ -73,6 +73,14 @@ Runtime:
   missing audio baseline fails the lane; `TSF_RECORD_BASELINE=1` (workflow input `record_baseline`)
   prints `RECORD` instead, and `tests/baselines/record-from-log.py` turns those lines into baseline files.
   See `tests/baselines/README.md`.
+- Baseline gate policy (owner decision, 2026-12-16): the app targets
+  arm64-v8a/armeabi-v7a only, so the **ARM64 and ARMv7 lanes carry the hard
+  baseline gate**. The four x86 lanes (ASan gcc/clang, ASan gcc SF3, 32-bit)
+  set `TSF_SKIP_BASELINE=1`: a hash mismatch prints a `WARNING` and continues
+  (informational), while every other check — ASan/UBSan, fuzz, allocation
+  injection, all functional tests — still fails the lane as before. The x86
+  baseline files are kept so the warning has something to compare against; a
+  mismatch there is still a signal worth a look, just not a merge blocker.
 - The gcc CI job asserts the valid-font audio hash against the upstream v0.9 reference
   (`d77c557477edc394`) and the valid-MIDI message hash against `f5b1513f9f7e8e13`, so a silent
   change in audio output or MIDI parsing fails the build instead of only being printed.

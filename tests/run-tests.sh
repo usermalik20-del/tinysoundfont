@@ -47,16 +47,24 @@ san_ready() { # san_ready <output> <source>
 
 # Compare the audio hash against the committed baseline; a missing baseline is
 # only tolerated outside CI or when the operator asked to record one.
+# TSF_SKIP_BASELINE=1 makes a mismatch a warning instead of a failure (used by
+# the x86 CI lanes: the app targets arm64-v8a/armeabi-v7a only, so the ARM
+# lanes carry the hard baseline gate; x86 drift is reported but non-blocking).
 check_baseline() { # check_baseline <hash>
 	local hash=$1 expect
 	echo "audio hash: $hash"
 	if [ -f "$BASELINE" ]; then
 		expect=$(cat "$BASELINE")
 		if [ "$hash" != "$expect" ]; then
-			echo "audio hash $hash differs from baseline $BASELINE ($expect)"
-			exit 1
+			if [ "${TSF_SKIP_BASELINE:-}" = "1" ]; then
+				echo "WARNING: audio hash $hash differs from baseline $BASELINE ($expect) - TSF_SKIP_BASELINE=1, informational only, continuing"
+			else
+				echo "audio hash $hash differs from baseline $BASELINE ($expect)"
+				exit 1
+			fi
+		else
+			echo "audio hash matches baseline $BASELINE"
 		fi
-		echo "audio hash matches baseline $BASELINE"
 	elif [ "${CI:-}" = "true" ] && [ -z "${TSF_RECORD_BASELINE:-}" ]; then
 		echo "missing baseline $BASELINE in CI (set TSF_RECORD_BASELINE=1 to record)"
 		exit 1
