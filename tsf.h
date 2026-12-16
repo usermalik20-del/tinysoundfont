@@ -139,6 +139,29 @@ TSFDEF void tsf_set_lazy_cache_limit(tsf* f, size_t max_bytes);
 // Prefetch (warm) the sample pages a preset will read
 TSFDEF void tsf_prefetch_preset(tsf* f, int preset_index);
 
+/* E14: zero-copy sample loading — the public half of the mapped-lazy design.
+ *
+ * tsf_probe_smpl_chunk walks a RIFF image through 'stream' WITHOUT reading
+ * sample data and reports the byte offset and size of the PCM16 'smpl'
+ * sub-chunk. Returns 0 for SF3 / compressed banks or malformed files. The
+ * offset is relative to the start of the stream (for a file mmap, that is
+ * the file offset of the first sample byte; keep it even — the caller
+ * aligns the mapping).
+ *
+ * tsf_load_with_external_pcm16 loads the presets from 'stream' but reads the
+ * samples from caller-owned little-endian PCM16 memory (for example an mmap
+ * of the file at the probed offset). 'samples' must stay valid until
+ * tsf_close; the engine never frees it. Returns NULL on big-endian hosts,
+ * for SF3 / compressed banks, or when the image is not a plain PCM16 bank.
+ *
+ * tsf_preset_sample_ranges enumerates the sample frame ranges a preset can
+ * play for a key window, for page-in / prefetch before playback. The
+ * callback receives [start, end) in frames into the sample bank. */
+TSFDEF int tsf_probe_smpl_chunk(struct tsf_stream* stream, unsigned long long* offset, unsigned int* bytes);
+TSFDEF tsf* tsf_load_with_external_pcm16(struct tsf_stream* stream, const short* samples, unsigned int frames);
+TSFDEF int tsf_preset_sample_ranges(const tsf* f, int preset_index, int key_lo, int key_hi,
+                                    void (*cb)(void* user, unsigned int start, unsigned int end), void* user);
+
 // Copy a tsf instance from an existing one, use tsf_close to close it as well.
 // All copied tsf instances and their original instance are linked, and share the underlying soundfont.
 // This allows loading a soundfont only once, but using it for multiple independent playbacks.
@@ -2876,6 +2899,106 @@ TSFDEF void tsf_prefetch_preset(tsf* f, int preset_index)
 			if (!budget) return;
 		}
 	}
+}
+
+/* E14: count the bytes flowing through the caller's stream so the probe can
+ * report absolute offsets without the caller tracking position. */
+struct tsf_probe_ctx
+{
+	struct tsf_stream* original;
+	unsigned long long pos;
+};
+static int tsf_probe_read(void* data, void* ptr, unsigned int size)
+{
+	struct tsf_probe_ctx* ctx = (struct tsf_probe_ctx*)data;
+	int res = ctx->original->read(ctx->original->data, ptr, size);
+	if (res > 0) ctx->pos += (unsigned long long)res;
+	return res;
+}
+static int tsf_probe_skip(void* data, unsigned int count)
+{
+	struct tsf_probe_ctx* ctx = (struct tsf_probe_ctx*)data;
+	int res = ctx->original->skip(ctx->original->data, count);
+	if (res) ctx->pos += count;
+	return res;
+}
+
+TSFDEF int tsf_probe_smpl_chunk(struct tsf_stream* stream, unsigned long long* offset, unsigned int* bytes)
+{
+	struct tsf_probe_ctx ctx;
+	struct tsf_stream probe;
+	struct tsf_riffchunk head, list, chunk;
+	if (!stream) return 0;
+	ctx.original = stream;
+	ctx.pos = 0;
+	probe.data = &ctx;
+	probe.read = tsf_probe_read;
+	probe.skip = tsf_probe_skip;
+	/* Same walker and form constraint as tsf_find_smpl: the zero-copy path
+	 * is defined for plain 'sfbk' PCM16 banks (SF3 / 'hydr' images return 0
+	 * and the caller keeps the decode path). */
+	if (!tsf_riffchunk_read(TSF_NULL, &head, &probe) || !TSF_FourCCEquals(head.id, "sfbk")) return 0;
+	while (tsf_riffchunk_read(&head, &list, &probe))
+	{
+		if (TSF_FourCCEquals(list.id, "sdta"))
+		{
+			while (tsf_riffchunk_read(&list, &chunk, &probe))
+			{
+				if (TSF_FourCCEquals(chunk.id, "smpl"))
+				{
+					/* ctx.pos is just past the smpl header: the data start. */
+					if (offset) *offset = ctx.pos;
+					if (bytes) *bytes = chunk.size;
+					return 1;
+				}
+				probe.skip(probe.data, chunk.size);
+			}
+		}
+		else probe.skip(probe.data, list.size);
+	}
+	return 0;
+}
+
+TSFDEF tsf* tsf_load_with_external_pcm16(struct tsf_stream* stream, const short* samples, unsigned int frames)
+{
+	struct tsf_lazy_source source;
+	if (!stream || !samples || frames < 2u) return TSF_NULL;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __BIG_ENDIAN__
+	return TSF_NULL; /* SF2 samples are little-endian PCM16 */
+#endif
+	/* The existing lazy-source machinery already owns exactly the required
+	 * semantics: fontSamples16 points at the caller's bytes, no decode
+	 * buffer is allocated, and ownedMap = NULL tells tsf_close to unmap /
+	 * free nothing. */
+	source.base = (const tsf_u8*)samples;
+	source.size = (size_t)frames * sizeof(tsf_s16);
+	source.ownedMap = TSF_NULL;
+	source.ownedMapSize = 0;
+	return tsf_load_internal_ex(stream, 1, &source); /* 1 = caller vouched for PCM16 */
+}
+
+TSFDEF int tsf_preset_sample_ranges(const tsf* f, int preset_index, int key_lo, int key_hi,
+                                    void (*cb)(void* user, unsigned int start, unsigned int end), void* user)
+{
+	const struct tsf_preset* preset;
+	unsigned int total;
+	int r;
+	if (!f || !cb || preset_index < 0 || preset_index >= f->presetNum) return 0;
+	if (key_lo < 0) key_lo = 0;
+	if (key_hi > 127) key_hi = 127;
+	if (key_lo > key_hi) return 1; /* valid preset, empty window: nothing to page in */
+	preset = &f->presets[preset_index];
+	total = f->sampleTotal;
+	for (r = 0; r < preset->regionNum; r++)
+	{
+		const struct tsf_region* region = &preset->regions[r];
+		unsigned int start = region->offset, end = region->end;
+		if (region->lokey > key_hi || region->hikey < key_lo) continue;
+		if (start >= total || end <= start) continue;
+		if (end > total) end = total;
+		cb(user, start, end);
+	}
+	return 1;
 }
 
 /* Free the memory related to this tsf instance. Lazily loaded banks point

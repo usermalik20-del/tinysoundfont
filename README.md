@@ -80,7 +80,7 @@ The original TinySoundFont is great but bare-bones. This fork adds the things re
 ✅ Key (poly) + channel pressure (CC25)  
 ✅ Portamento (CC65 switch, 14-bit CC5/CC37 time, CC84 portamento control)  
 ✅ Sostenuto pedal (CC66)  
-✅ **Lazy sample loading** (metadata-only; sample bytes read on demand from caller-owned memory or an owned mmap — bit-identical to eager)  
+✅ **Lazy sample loading** (metadata-only; sample bytes read on demand from caller-owned memory or an owned mmap — bit-identical to eager; E14 public API: `tsf_probe_smpl_chunk` / `tsf_load_with_external_pcm16` / `tsf_preset_sample_ranges`)  
 ✅ Pitch bend, mod wheel, channel pressure  
 ✅ SF2/FluidSynth level curves (velocity, CC7/CC11, initial attenuation)  
 ✅ Bank/program changes, MIDI CC 0–127  
@@ -132,7 +132,27 @@ MIT — free for commercial use, no attribution required in binary. Based on SFZ
 
 ## Release Notes
 
-**Latest: E12 — GS Tone Modify + drum NRPNs (beyond FluidSynth)**  
+**Latest: E14 — Zero-copy sample loading (public API for the mapped-lazy design)**  
+The mapped-memory lazy loader already kept sample bytes in caller-owned
+memory with no decode buffer; this package adds the three public APIs an
+application needs to drive it (KANTA's mmap wrapper is the target user):
+`tsf_probe_smpl_chunk(stream, &offset, &bytes)` locates the PCM16 `smpl`
+chunk by walking the RIFF headers through the caller's own stream — no
+sample data is read, and it uses the same `sfbk` walker as
+`tsf_load_lazy_mapped` so a probe always feeds a load that succeeds;
+`tsf_load_with_external_pcm16(stream, samples, frames)` builds the lazy
+bank from caller-provided little-endian PCM16 (an mmap at the probed
+offset) and renders **bit-identical** to the eager load; and
+`tsf_preset_sample_ranges(f, preset, key_lo, key_hi, cb, user)` reports the
+per-region frame ranges a preset can play, for page-in before playback.
+No engine struct changes: the lazy-source machinery already carried the
+"external bytes are never freed" semantics, so `tsf_close` on an external
+load frees only metadata. `tests/zerocopy.c` (26 checks, lane `[7d]`) pins
+probe-vs-`tsf_find_smpl` agreement, SF3/truncated rejection, range bounds,
+pointer identity, and eager-vs-external byte-identity on the lazy.c note
+sequence.
+
+**Previous: E12 — GS Tone Modify + drum NRPNs (beyond FluidSynth)**  
 FluidSynth only interprets the SoundFont NRPN (MSB 120); GS NRPNs are ignored
 there, so this is fork-only. The Roland **Tone Modify** parameters are now
 reachable two ways, both writing the same per-channel state and both applied at
