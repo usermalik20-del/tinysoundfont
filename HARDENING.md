@@ -620,6 +620,42 @@ the limiter on; after an instantly killed loud stack the gain is 0.2123
 later (one-pole release), and the tail from 2 s on is bit-identical to the
 unlimited render.
 
+## Lazy sample loading (mapped memory + E14 public API)
+The metadata-only load path reads presets through `tsf_load_internal_ex` with
+a `tsf_lazy_source`: `fontSamples16` points straight at the caller's bytes
+(the `smpl` chunk of an mmap or a memory buffer) and **no decode buffer is
+allocated** — verified by `tests/lazy.c`, which renders identical audio for
+eager, lazy-memory and lazy-file and checks the pointer identity
+(`fontSamples16 == source + smpl_offset`). Page residency is the OS's;
+`tsf_prefetch_preset` warms the exact frames a preset will tap (two ahead,
+for the interpolator) under the advisory `tsf_set_lazy_cache_limit` budget.
+`tsf_close` never frees caller-owned bytes: `ownedMap == NULL` marks them
+external, and only the tsf-owned mmap from `tsf_load_filename_lazy` is unmapped
+inside `tsf_close` (the ASan/UBSan lane proves the ownership split).
+
+The E14 public API on top of that:
+- `tsf_probe_smpl_chunk(stream, &offset, &bytes)` — walks the RIFF headers
+  through the caller's stream (with a position-tracking proxy) without
+  reading sample data. Same walker and same `sfbk` form constraint as
+  `tsf_find_smpl`, so a probed offset always feeds a load that will succeed.
+  Returns 0 for SF3 / compressed banks and truncated images.
+- `tsf_load_with_external_pcm16(stream, samples, frames)` — builds the lazy
+  source from caller-provided little-endian PCM16 and calls the shared load
+  path with `validated_pcm = 1`. No struct changes were needed: the
+  lazy-source mechanism already carried the "external bytes, never freed"
+  semantics. NULL on big-endian hosts, SF3, or a bank smaller than two frames.
+- `tsf_preset_sample_ranges(f, preset, key_lo, key_hi, cb, user)` — emits the
+  per-region `[offset, end)` frame ranges for the regions whose key window
+  overlaps the query, clamped to `sampleTotal`, for page-in before playback.
+
+Measured behaviour (`tests/zerocopy.c`, 26 checks, lane `[7d]`): the probe
+agrees with `tsf_find_smpl` on the fixture and rejects a truncated image and a
+non-`sfbk` form; the ranges stay inside the bank and the 0-0 key window never
+reports more than 0-127; the external-PCM16 load points at the caller's bytes
+(`fontSamples16 == buf + smpl_offset`), matches `sampleTotal` / preset count,
+and renders **bit-identical** to the eager load on the full lazy.c note
+sequence (same hash); `tsf_close` leaves the caller's buffer intact.
+
 ## Realtime guarantees
 - Rendering performs no allocation: verified by `tests/realtime.c`, which
   replaces the allocators with counting wrappers and fails if a single

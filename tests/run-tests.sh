@@ -104,6 +104,10 @@ echo "[ 7c] gsnrpn: GS Tone Modify + drum NRPNs (E12)"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_gsnrpn gsnrpn.c -lm
 /tmp/tsf_gsnrpn $SF2
 
+echo "[ 7d] zerocopy: smpl probe, external PCM16 load, sample ranges (E14)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_zerocopy zerocopy.c -lm
+/tmp/tsf_zerocopy $SF2
+
 echo "[ 8/10] effects: chorus / reverb stage, sends and CC91 / CC93"
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_fx fx.c -lm
 /tmp/tsf_fx $SF2
