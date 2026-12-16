@@ -693,13 +693,20 @@ Where the time went (before the change, 128 voices dry, callgrind, 8 blocks =
 
 What changed (three surgical edits, all inside `tsf.h`, no new API, no new
 dependency, no NEON):
-1. `tsf_sample_read`: the divisor is applied as `* TSF_PCM16_SCALE`
-   (`1.0 / 32767.0`) instead of `/ 32767.0`. This is not an approximation:
-   both forms round to the nearest double and then to float, and
-   `(double)s / 32767.0` and `(double)s * (1.0/32767.0)` give the same float for
-   **all 65536** PCM16 values — an exhaustive check (`tests/perf.c`, first two
-   checks) that runs in every lane, including the 32-bit and ARMv7 ones. The
+1. `tsf_sample_read`: on binary64-double platforms the divisor is applied as
+   `* TSF_PCM16_SCALE` (`1.0 / 32767.0`) instead of `/ 32767.0`. Both forms
+   round to the nearest double and then to float, and on binary64 they give the
+   same float for **all 65536** PCM16 values — an exhaustive check
+   (`tests/perf.c`, first check) that runs in every lane, including ARMv7. The
    multiply retires in one cycle where the division stalls the pipe.
+   Exception: the 32-bit x86 **x87 FPU** rounds both forms to 80-bit extended
+   precision instead, where they diverge for 2 of the 65536 values. The
+   multiply would therefore shift the pinned m32 baseline
+   (`30688b1b7d19e3d7`), so that path keeps the original division — the
+   `__i386__ && !__SSE2__` branch in `tsf_pcm16_to_float`. Every pinned lane
+   (m32, x86-64, ARM64, ARMv7, clang) renders bit-identically to pre-E15; the
+   division's cost is immaterial on a 32-bit x86 build this code no longer
+   targets for the app.
 2. `tsf_voice_render`: the effect-bus pointer, the bus bound and the running
    bus index are hoisted out of the per-sample loop (they cannot change while a
    block renders; the three `+=` writes keep their exact operands and order).

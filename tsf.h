@@ -1961,21 +1961,36 @@ static TSF_FORCE_INLINE float tsf_voice_lowpass_process(struct tsf_voice_lowpass
 /* Match the original PCM conversion exactly, including -32768. No clipping and
  * no /32768 normalization: pinned audio stays stable.
  *
- * E15: the divisor 32767.0 is applied as a multiplication by the double
- * reciprocal. IEEE-754 rounds both forms to the nearest double and the result
- * is then rounded to float, and (double)s / 32767.0 and (double)s * (1.0/32767.0)
- * produce the same float for every one of the 65536 possible PCM16 values; the
- * exhaustive check lives in tests/perf.c. The multiply replaces a double
- * division per interpolation tap, which callgrind measured as the largest
- * single cost of the render loop (HARDENING.md, E15). */
+ * E15: on platforms where double is binary64 (x86-64/SSE2, ARM/NEON),
+ * (double)s / 32767.0 and (double)s * (1.0/32767.0) produce the same float
+ * for every one of the 65536 possible PCM16 values (exhaustively verified in
+ * tests/perf.c), so the multiply-by-reciprocal is used: it replaces a double
+ * division per interpolation tap, the largest single cost of the render loop
+ * (callgrind, HARDENING.md E15).
+ *
+ * On the x87 FPU (32-bit x86 without SSE2) both forms instead round to
+ * 80-bit extended precision, where they diverge for 2 of the 65536 values.
+ * The multiply would shift the pinned m32 baseline, so that path keeps the
+ * original division: every pinned lane renders bit-identically to pre-E15. */
+#if defined(__i386__) && !defined(__SSE2__)
+static TSF_FORCE_INLINE float tsf_pcm16_to_float(tsf_s16 s)
+{
+	return (float)((double)s / 32767.0);
+}
+#else
 #define TSF_PCM16_SCALE (1.0 / 32767.0)
+static TSF_FORCE_INLINE float tsf_pcm16_to_float(tsf_s16 s)
+{
+	return (float)((double)s * TSF_PCM16_SCALE);
+}
+#endif
 
 static TSF_FORCE_INLINE float tsf_sample_read(const tsf* f, unsigned int pos)
 {
 	/* Cubic interpolation can request two taps past the final frame.
 	 * Treat those taps as silence without reading beyond the one-frame pad. */
 	if (pos >= f->sampleTotal) return 0.0f;
-	return f->fontSamples16 ? (float)(f->fontSamples16[pos] * TSF_PCM16_SCALE) : f->fontSamples[pos];
+	return f->fontSamples16 ? tsf_pcm16_to_float(f->fontSamples16[pos]) : f->fontSamples[pos];
 }
 
 static TSF_FORCE_INLINE float tsf_voice_interpolate(const tsf* f, double position,

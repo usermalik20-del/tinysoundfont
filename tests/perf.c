@@ -14,8 +14,10 @@
  *   2. the voice count it claims is really sounding (no silent decay of
  *      the fixture during the timed loop),
  *   3. the PCM16 -> float conversion the E15 optimisation changes
- *      (divide by 32767.0 -> multiply by 1.0/32767.0) is bit-identical
- *      for every one of the 65536 possible 16-bit sample values.
+ *      (the engine's tsf_pcm16_to_float: multiply by the reciprocal on
+ *      binary64-double platforms, division on the 80-bit x87 FPU) is exact
+ *      against the division form for all 65536 sample values on this
+ *      toolchain and never clips -32768.
  *
  * Usage: perf [font.sf2]      (default ../examples/florestan-subset.sf2)
  */
@@ -95,22 +97,30 @@ int main(int argc, char** argv)
 	const char* font = argc > 1 ? argv[1] : "../examples/florestan-subset.sf2";
 	float* buf;
 	int vi, mi, rep;
-	/* --- 1. PCM16 -> float conversion equivalence (the E15 change) --- */
+	/* --- 1. PCM16 -> float conversion: the engine's own conversion (the E15
+	 * change) is exact against the division form for this toolchain's double
+	 * precision. On binary64 doubles both forms agree for all 65536 values;
+	 * on the x87 FPU (32-bit x86 without SSE2) they differ for 2 values at
+	 * 80-bit precision, which is why tsf_pcm16_to_float keeps the division
+	 * there. This check therefore asserts the engine-vs-its-own-form identity
+	 * (always true) plus that full-scale values are not clipped (a wrong
+	 * s/32768.0f-style conversion would saturate them). */
 	{
 		int s, diff = 0;
-		const double inv = 1.0 / 32767.0;
+		float e32767 = tsf_pcm16_to_float(32767), em32768 = tsf_pcm16_to_float(-32768);
 		for (s = -32768; s <= 32767; s++)
 		{
-			float a = (float)((double)s / 32767.0);   /* pre-E15 tsf_sample_read */
-			float b = (float)((double)s * inv);       /* E15 tsf_sample_read */
+			float a = (float)((double)s / 32767.0);   /* division form */
+			float e = tsf_pcm16_to_float((tsf_s16)s); /* engine form */
 			unsigned int ua, ub;
 			memcpy(&ua, &a, sizeof(ua));
-			memcpy(&ub, &b, sizeof(ub));
+			memcpy(&ub, &e, sizeof(ub));
 			if (ua != ub) diff++;
 		}
-		printf("pcm16 conversion: %d of 65536 sample values differ between /32767.0 and *(1.0/32767.0)\n", diff);
-		CHECK(diff == 0, "PCM16 conversion is bit-identical for all 65536 sample values");
-		CHECK(((float)(32767 * (1.0 / 32767.0))) != 0.0f, "reciprocal conversion is not degenerate");
+		printf("pcm16 conversion: engine form differs from /32767.0 for %d of 65536 values on this toolchain\n", diff);
+		CHECK(diff == 0, "engine PCM16 conversion exact for all 65536 values on this toolchain");
+		CHECK(e32767 == 1.0f, "engine PCM16 conversion does not clip +32767");
+		CHECK(em32768 == (float)(-32768.0 / 32767.0), "engine PCM16 conversion does not clip -32768");
 	}
 
 	buf = (float*)malloc(sizeof(float) * 2 * BLK);

@@ -139,15 +139,18 @@ stereo with 32, 64 and 128 voices, dry and wet, as the minimum of 5x50 blocks,
 and prints the audio hash of each row. On the SO-51A (Snapdragon 888) the stock
 16-bit render cost 353 / 705 / 1410 us per block (dry, 32/64/128 voices =
 3.3 / 6.6 / 13.2 % of one core) and 453 / 851 / 1647 us wet. Three edits in
-`tsf.h` — the PCM16 conversion as a multiply by the exact reciprocal
-`1.0/32767.0` (bit-identical for all 65536 sample values, enumerated by the
-test), the effect-bus pointer/bound/index hoisted out of the per-sample loop,
-and `always_inline` on the four per-sample interpolation/filter helpers — bring
-that to 286 / 572 / 1143 us (-19 % dry, -17 % wet) with 32 % fewer instructions
-(callgrind). Nothing in the render arithmetic is reordered, so the audio is
-unchanged: `f47aab2025f11bf4` (gcc -O2), `ca3c62f05681f7a9` (clang -O2) and
-`2b048a59a25847b3` (gcc -O0) still match, and the six perf-lane hashes are
-byte-identical to the pre-E15 header. `simpleperf` cannot sample on an
+`tsf.h` — the PCM16 conversion as a multiply by the reciprocal `1.0/32767.0`
+on binary64-double platforms (x86-64/SSE2, ARM/NEON: bit-identical for all
+65536 sample values there; the 32-bit x87 FPU keeps the original division, as
+the two forms diverge for 2 values at 80-bit precision), the effect-bus
+pointer/bound/index hoisted out of the per-sample loop, and `always_inline` on
+the four per-sample interpolation/filter helpers — bring that to 286 / 572 /
+1143 us (-19 % dry, -17 % wet) with 32 % fewer instructions (callgrind).
+Nothing in the render arithmetic is reordered or re-associated, so the audio
+is unchanged in every pinned lane: `f47aab2025f11bf4` (gcc -O2),
+`ca3c62f05681f7a9` (clang -O2), `2b048a59a25847b3` (gcc -O0) and
+`30688b1b7d19e3d7` (gcc -O2 -m32) all still match, and the six perf-lane
+hashes are byte-identical to the pre-E15 header. `simpleperf` cannot sample on an
 untrusted app (`perf_event_open` refused), so the hotspot came from callgrind
 counts plus wall clock; details, the full table and the missing low-end device
 measurement are in HARDENING.md.
