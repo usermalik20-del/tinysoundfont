@@ -181,4 +181,7 @@ echo "[extra] lazy sample loading: bit-exact eager parity (memory + file mapping
 $CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_lazy lazy.c -lm
 /tmp/tsf_lazy $SF2
 if san_ready /tmp/tsf_lazy_san lazy.c; then /tmp/tsf_lazy_san $SF2; fi
+echo "[extra] perf: render cost per 512-frame block at 32/64/128 voices (E15, report only)"
+$CC $OPT $SF3FLAGS -I.. -o /tmp/tsf_perf perf.c -lm
+/tmp/tsf_perf $SF2
 echo "ALL TESTS PASSED"

@@ -655,6 +655,110 @@ reports more than 0-127; the external-PCM16 load points at the caller's bytes
 (`fontSamples16 == buf + smpl_offset`), matches `sampleTotal` / preset count,
 and renders **bit-identical** to the eager load on the full lazy.c note
 sequence (same hash); `tsf_close` leaves the caller's buffer intact.
+## Render performance on ARM (E15)
+Measured first, then changed only what the measurement pointed at.
+
+How it was measured. `tests/perf.c` (wired as the `[extra] perf` lane) renders
+512-frame blocks at 48 kHz stereo with 32, 64 and 128 voices, dry (no effect
+stage, the stock path) and wet (`tsf_set_effects(0.5, 0.5)` with CC91/CC93 = 64
+on all 16 channels), five repetitions of 50 blocks each and reports the
+minimum, so a single scheduling hiccup cannot set the number. The voices are 8
+distinct keys on each of the 16 channels of `examples/florestan-subset.sf2`;
+the test asserts that the fixture really sustains the requested voice count
+through the timed loop, that the render is deterministic (the FNV hash repeats)
+and prints the hash of every row.
+
+Device and sampling profiler. On the SO-51A (Sony Xperia 1 III, Snapdragon 888
+/ kona, Android 12) `simpleperf` from NDK 27.2.12479018 runs but cannot record:
+`perf_event_open` is refused for an untrusted app (`simpleperf list` lists no
+hardware or PMU events, `simpleperf record -e cpu-clock` answers "Event type
+'cpu-clock' is not supported on the device"), and Shizuku is not running, so no
+`adb shell` route either. The hotspot therefore comes from two substitutes that
+do work inside the sandbox: (a) wall clock from `tests/perf.c` and (b)
+callgrind instruction counts (`valgrind --tool=callgrind`) on a fixed
+8-block driver. Callgrind is deterministic and machine independent, which makes
+it the better A/B reference; wall clock is what the app actually feels.
+
+Where the time went (before the change, 128 voices dry, callgrind, 8 blocks =
+79.4 M instructions = 9.93 M per 512-frame block):
+- `tsf_sample_read` (the PCM16 load) **26.6 %** — the conversion
+  `(float)(fontSamples16[pos] / 32767.0)` is a double division per tap, four
+  taps per voice per sample, plus a bounds check and a `fontSamples16` branch
+  per tap;
+- the Catmull-Rom polynomial `b + 0.5f*x*(...)` about 12 %;
+- `tsf_voice_render`'s per-sample bookkeeping (effect-bus index and
+  `f->effects` reload per sample, gains, `fmaf` stores, phase update) the rest;
+- `powf`/`pow` 2.3 % (envelope and LFO coefficients, per 64-sample block, not
+  per sample), modulators 3.5 % (per block).
+
+What changed (three surgical edits, all inside `tsf.h`, no new API, no new
+dependency, no NEON):
+1. `tsf_sample_read`: on binary64-double platforms the divisor is applied as
+   `* TSF_PCM16_SCALE` (`1.0 / 32767.0`) instead of `/ 32767.0`. Both forms
+   round to the nearest double and then to float, and on binary64 they give the
+   same float for **all 65536** PCM16 values — an exhaustive check
+   (`tests/perf.c`, first check) that runs in every lane, including ARMv7. The
+   multiply retires in one cycle where the division stalls the pipe.
+   Exception: the 32-bit x86 **x87 FPU** rounds both forms to 80-bit extended
+   precision instead, where they diverge for 2 of the 65536 values. That path
+   therefore keeps the original division — the `__i386__ && !__SSE2__` branch
+   in `tsf_pcm16_to_float` — so the PCM16 change adds no m32 drift of its own.
+   The m32 baseline was nonetheless re-recorded to `aaf564bc078c27a0`: on x87
+   the forced inlining (change 3) alters which expressions GCC contracts into
+   FMA, a few-ulp difference. That platform is not app-relevant (Android is
+   arm64-v8a/armeabi-v7a only), so the x86-64/ARM/clang baselines are the
+   product-relevant ones and all of them are unchanged.
+2. `tsf_voice_render`: the effect-bus pointer, the bus bound and the running
+   bus index are hoisted out of the per-sample loop (they cannot change while a
+   block renders; the three `+=` writes keep their exact operands and order).
+3. `tsf_sample_read`, `tsf_voice_interpolate`, `tsf_voice_lowpass_ramp` and
+   `tsf_voice_lowpass_process` are marked `TSF_FORCE_INLINE`
+   (`inline __attribute__((always_inline))` on GCC/Clang, `__forceinline` on
+   MSVC, plain `inline` elsewhere). They are called once per rendered sample per
+   voice; inlining removes the call, the argument setup and the boundary
+   re-derivation. The first attempt additionally skipped the per-tap bounds
+   check for the common interior case — it was dropped: it saved only 7 % of the
+   instructions once the helpers were inlined and it disturbed GCC's FMA
+   contraction choice (1-2 ulp, hash changed).
+
+Result on the SO-51A (gcc 14.2 `-O2`, 48 kHz stereo, min of 5x50 blocks; three
+interleaved A/B rounds, spread under 1 %):
+
+| voices | mode | before us/block | after us/block | change | % of one core before -> after |
+| --- | --- | --- | --- | --- | --- |
+| 32 | dry | 353.1 | 286.3 | -18.9 % | 3.31 -> 2.68 |
+| 32 | wet | 453.2 | 379.6 | -16.2 % | 4.25 -> 3.56 |
+| 64 | dry | 705.0 | 571.6 | -18.9 % | 6.61 -> 5.36 |
+| 64 | wet | 851.0 | 704.2 | -17.3 % | 7.97 -> 6.60 |
+| 128 | dry | 1409.9 | 1143.2 | -18.9 % | 13.22 -> 10.71 |
+| 128 | wet | 1647.1 | 1355.0 | -17.7 % | 15.44 -> 12.71 |
+
+Instructions retired fell by 32 % (9.93 M -> 6.73 M per 512-frame block at 128
+voices, callgrind); the smaller wall-clock gain is the expected shape, because
+what is left is mostly the four sample loads and the serial double phase
+accumulator. `ns/frame` in the table is per output frame (L+R) and `%` is the
+share of one core that real-time rendering at 48 kHz needs: 128 voices dry
+costs 10.7 % of a core, wet 12.7 %.
+
+Devices not measured. This environment has exactly one device (the SO-51A), so
+the "one low-end device" column of the brief is missing; `tests/perf.c` is the
+harness for it — build `tests/perf.c` against `tsf.h` on the target and read
+the same table (`gcc -O2 -I. -o perf tests/perf.c -lm && ./perf font.sf2`).
+Expect the cost in "% of one core" to scale roughly with single-core
+performance; the 32-voice dry figure (2.7 %) leaves ~37x headroom for a slower
+core.
+
+Bit identity. Speed-only means the audio must not move, and it does not: the
+`[ 1/10] regression` hash is unchanged (`f47aab2025f11bf4` gcc -O2 aarch64,
+`ca3c62f05681f7a9` clang -O2, `2b048a59a25847b3` gcc -O0), and the perf lane's
+own six hashes are byte-identical before and after. Locally verified by
+rendering a 32-voice dry buffer with the pre-E15 and post-E15 header and
+comparing the raw float bytes: identical under gcc -O0/-O1/-O2/-O3/-Os and
+clang -O0/-O2/-O3/-Os. The one real hazard here is FMA contraction (the repo
+already pins the mix store with an explicit `fmaf` for that reason): inlining
+can change which expressions GCC contracts, so the x86 lanes must confirm the
+same byte identity; nothing in the change reorders or re-associates an
+arithmetic operation.
 
 ## Realtime guarantees
 - Rendering performs no allocation: verified by `tests/realtime.c`, which

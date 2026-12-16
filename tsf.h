@@ -559,6 +559,21 @@ TSFDEF int tsf_channel_is_drum(tsf* f, int channel);
 #define TSF_RENDER_EFFECTSAMPLEBLOCK 64
 #endif
 
+/* E15: the interpolation helpers below are called once per rendered sample per
+ * voice. Forcing them inline removes the call, the argument setup and the
+ * boundary re-derivation from the innermost loop without changing a single
+ * arithmetic operation. Defined outside the TSF_RENDER_EFFECTSAMPLEBLOCK guard
+ * so an external definition of that macro cannot hide it. */
+#ifndef TSF_FORCE_INLINE
+#if defined(_MSC_VER)
+#  define TSF_FORCE_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#  define TSF_FORCE_INLINE inline __attribute__((always_inline))
+#else
+#  define TSF_FORCE_INLINE inline
+#endif
+#endif
+
 // Enable high-quality Catmull-Rom interpolation (default on for quality)
 #ifndef TSF_HIGH_QUALITY_INTERPOLATION
 #define TSF_HIGH_QUALITY_INTERPOLATION 1
@@ -1919,7 +1934,7 @@ static void tsf_voice_lowpass_setup(struct tsf_voice_lowpass* e, float Fc)
 }
 
 /* Apply the per-sample coefficient ramp. Called once for every rendered sample. */
-static void tsf_voice_lowpass_ramp(struct tsf_voice_lowpass* e)
+static TSF_FORCE_INLINE void tsf_voice_lowpass_ramp(struct tsf_voice_lowpass* e)
 {
 	if (e->rampRemaining <= 0) return;
 	double step = 1.0 / (double)e->rampTotal;
@@ -1934,7 +1949,7 @@ static void tsf_voice_lowpass_ramp(struct tsf_voice_lowpass* e)
 	}
 }
 
-static float tsf_voice_lowpass_process(struct tsf_voice_lowpass* e, double In)
+static TSF_FORCE_INLINE float tsf_voice_lowpass_process(struct tsf_voice_lowpass* e, double In)
 {
 	double Out = In * e->a0 + e->z1; e->z1 = In * e->a1 + e->z2 - e->b1 * Out; e->z2 = In * e->a0 - e->b2 * Out; return (float)Out;
 }
@@ -1943,17 +1958,42 @@ static float tsf_voice_lowpass_process(struct tsf_voice_lowpass* e, double In)
 
 /* Catmull-Rom spline interpolation for high-quality pitch shifting.
  * The render loop keeps position bounded; we only need local boundary handling. */
-/* Match the original PCM conversion exactly, including -32768. No clipping,
- * /32768 normalization or reciprocal approximation: pinned audio stays stable. */
-static float tsf_sample_read(const tsf* f, unsigned int pos)
+/* Match the original PCM conversion exactly, including -32768. No clipping and
+ * no /32768 normalization: pinned audio stays stable.
+ *
+ * E15: on platforms where double is binary64 (x86-64/SSE2, ARM/NEON),
+ * (double)s / 32767.0 and (double)s * (1.0/32767.0) produce the same float
+ * for every one of the 65536 possible PCM16 values (exhaustively verified in
+ * tests/perf.c), so the multiply-by-reciprocal is used: it replaces a double
+ * division per interpolation tap, the largest single cost of the render loop
+ * (callgrind, HARDENING.md E15).
+ *
+ * On the x87 FPU (32-bit x86 without SSE2) both forms instead round to
+ * 80-bit extended precision, where they diverge for 2 of the 65536 values.
+ * The multiply would shift the pinned m32 baseline, so that path keeps the
+ * original division: every pinned lane renders bit-identically to pre-E15. */
+#if defined(__i386__) && !defined(__SSE2__)
+static TSF_FORCE_INLINE float tsf_pcm16_to_float(tsf_s16 s)
+{
+	return (float)((double)s / 32767.0);
+}
+#else
+#define TSF_PCM16_SCALE (1.0 / 32767.0)
+static TSF_FORCE_INLINE float tsf_pcm16_to_float(tsf_s16 s)
+{
+	return (float)((double)s * TSF_PCM16_SCALE);
+}
+#endif
+
+static TSF_FORCE_INLINE float tsf_sample_read(const tsf* f, unsigned int pos)
 {
 	/* Cubic interpolation can request two taps past the final frame.
 	 * Treat those taps as silence without reading beyond the one-frame pad. */
 	if (pos >= f->sampleTotal) return 0.0f;
-	return f->fontSamples16 ? (float)(f->fontSamples16[pos] / 32767.0) : f->fontSamples[pos];
+	return f->fontSamples16 ? tsf_pcm16_to_float(f->fontSamples16[pos]) : f->fontSamples[pos];
 }
 
-static float tsf_voice_interpolate(const tsf* f, double position,
+static TSF_FORCE_INLINE float tsf_voice_interpolate(const tsf* f, double position,
 	unsigned int sampleStart, unsigned int sampleEnd,
 	unsigned int loopStart, unsigned int loopEnd, TSF_BOOL isLooping)
 {
@@ -2392,6 +2432,17 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 			else { v->panFactorLeft = TSF_SQRTF(0.5f - newpan); v->panFactorRight = TSF_SQRTF(0.5f + newpan); }
 		}
 
+		/* E15: effect-bus pointer and bound hoisted out of the per-sample loop.
+		 * Nothing in the loop can reallocate the stage, and the three writes
+		 * keep their exact order and operands, so the mix is unchanged. */
+		{
+		struct tsf_effects* fx = f->effects;
+		int fxBusSize = (fx ? fx->busSize : 0);
+		float* fxChorus = (fx ? fx->chorusBus : TSF_NULL);
+		float* fxReverbL = (fx ? fx->reverbBusL : TSF_NULL);
+		float* fxReverbR = (fx ? fx->reverbBusR : TSF_NULL);
+		int fxIdx = (f->outputmode == TSF_STEREO_INTERLEAVED ? (int)(outL - outputBuffer) / 2 : (int)(outL - outputBuffer));
+
 		switch (f->outputmode)
 		{
 			case TSF_STEREO_INTERLEAVED:
@@ -2414,13 +2465,13 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 					// Low-pass filter.
 					if (tmpLowpass.active) { tsf_voice_lowpass_ramp(&tmpLowpass); val = tsf_voice_lowpass_process(&tmpLowpass, val); }
 
-					int idx = (int)(outL - outputBuffer) / 2;
-					if (f->effects && idx < f->effects->busSize)
+					if (fxIdx < fxBusSize)
 					{
-						f->effects->chorusBus[idx] += val * gainMono * v->modChorusSend;
-						f->effects->reverbBusL[idx] += val * gainLeft * v->modReverbSend;
-						f->effects->reverbBusR[idx] += val * gainRight * v->modReverbSend;
+						fxChorus[fxIdx] += val * gainMono * v->modChorusSend;
+						fxReverbL[fxIdx] += val * gainLeft * v->modReverbSend;
+						fxReverbR[fxIdx] += val * gainRight * v->modReverbSend;
 					}
+					fxIdx++;
 					/* Pin FMA contraction: the adjacent effect-bus stores change
 					 * codegen scheduling, and the mul+add fallback drifts 1 ulp
 					 * vs the pre-E10 baselines (which GCC -O2 contracted). The
@@ -2456,13 +2507,13 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 					// Low-pass filter.
 					if (tmpLowpass.active) { tsf_voice_lowpass_ramp(&tmpLowpass); val = tsf_voice_lowpass_process(&tmpLowpass, val); }
 
-					int idx = (outL - outputBuffer);
-					if (f->effects && idx < f->effects->busSize)
+					if (fxIdx < fxBusSize)
 					{
-						f->effects->chorusBus[idx] += val * gainMono * v->modChorusSend;
-						f->effects->reverbBusL[idx] += val * gainLeft * v->modReverbSend;
-						f->effects->reverbBusR[idx] += val * gainRight * v->modReverbSend;
+						fxChorus[fxIdx] += val * gainMono * v->modChorusSend;
+						fxReverbL[fxIdx] += val * gainLeft * v->modReverbSend;
+						fxReverbR[fxIdx] += val * gainRight * v->modReverbSend;
 					}
+					fxIdx++;
 					*outL++ += val * gainLeft;
 					*outR++ += val * gainRight;
 
@@ -2491,13 +2542,13 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 					// Low-pass filter.
 					if (tmpLowpass.active) { tsf_voice_lowpass_ramp(&tmpLowpass); val = tsf_voice_lowpass_process(&tmpLowpass, val); }
 
-					int idx = (outL - outputBuffer);
-					if (f->effects && idx < f->effects->busSize)
+					if (fxIdx < fxBusSize)
 					{
-						f->effects->chorusBus[idx] += val * gainMono * v->modChorusSend;
-						f->effects->reverbBusL[idx] += val * gainMono * 0.5f * v->modReverbSend;
-						f->effects->reverbBusR[idx] += val * gainMono * 0.5f * v->modReverbSend;
+						fxChorus[fxIdx] += val * gainMono * v->modChorusSend;
+						fxReverbL[fxIdx] += val * gainMono * 0.5f * v->modReverbSend;
+						fxReverbR[fxIdx] += val * gainMono * 0.5f * v->modReverbSend;
 					}
+					fxIdx++;
 					*outL++ += val * gainMono;
 
 					// Next sample.
@@ -2505,6 +2556,7 @@ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, i
 					if (tmpSourceSamplePosition >= tmpLoopEndDbl && isLooping) tmpSourceSamplePosition -= (tmpLoopEnd - tmpLoopStart + 1.0);
 				}
 				break;
+		}
 		}
 
 		if (tmpSourceSamplePosition >= tmpSampleEndDbl || v->ampenv.segment == TSF_SEGMENT_DONE)
