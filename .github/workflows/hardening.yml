@@ -32,6 +32,11 @@ jobs:
       - name: Show toolchain
         run: gcc --version | head -1
       - name: Run hardening test suite
+        # x86 lane: the baseline comparison is informational (owner policy:
+        # the product targets arm64-v8a/armeabi-v7a; the ARM lanes gate).
+        # ASan/UBSan and every other check still fail the lane.
+        env:
+          TSF_SKIP_BASELINE: '1'
         run: bash tests/run-tests.sh
 
   sanitizers-clang:
@@ -44,6 +49,8 @@ jobs:
       - name: Show toolchain
         run: clang --version | head -1
       - name: Run hardening test suite with clang
+        env:
+          TSF_SKIP_BASELINE: '1' # x86 lane: baseline informational (see sanitizers job)
         run: CC=clang bash tests/run-tests.sh
 
   sanitizers-sf3:
@@ -56,6 +63,7 @@ jobs:
       - name: Run hardening test suite with the SF3 path compiled in
         env:
           TSF_BASELINE_SUFFIX: -stbvorbis
+          TSF_SKIP_BASELINE: '1' # x86 lane: baseline informational (see sanitizers job)
         run: STBVORBIS=/tmp/stb_vorbis.c bash tests/run-tests.sh
 
   runtime-32bit:
@@ -70,6 +78,7 @@ jobs:
       - name: Run hardening test suite as 32-bit binaries
         env:
           TSF_BASELINE_SUFFIX: -m32
+          TSF_SKIP_BASELINE: '1' # x86 lane: baseline informational (see sanitizers job)
         run: CC="gcc -m32" bash tests/run-tests.sh
 
   runtime-armv7:
